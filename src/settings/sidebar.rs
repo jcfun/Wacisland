@@ -1,29 +1,30 @@
 //! Fixed-size, event-driven navigation drag state. No worker or idle polling.
-use crate::widgets::WidgetKind;
+use crate::widgets::FeatureItem;
 
 pub(super) const TOP: f32 = 311.0;
 pub(super) const STEP: f32 = 33.0;
+const COUNT: usize = FeatureItem::COUNT;
 
 pub(super) struct Sidebar {
-    pub order: Vec<WidgetKind>,
-    pub y: [f32; WidgetKind::COUNT],
-    pub floating: Option<WidgetKind>,
+    pub order: Vec<FeatureItem>,
+    pub y: [f32; COUNT],
+    pub floating: Option<FeatureItem>,
     pub dragging: bool,
     pub lift: f32,
     grab: f32,
 }
 
 impl Sidebar {
-    pub fn new(order: &[WidgetKind]) -> Self {
-        let mut normalized = Vec::with_capacity(WidgetKind::COUNT);
-        for kind in order.iter().copied().chain(WidgetKind::ALL) {
-            if !normalized.contains(&kind) {
-                normalized.push(kind);
+    pub fn new(order: &[FeatureItem]) -> Self {
+        let mut normalized = Vec::with_capacity(COUNT);
+        for item in order.iter().copied().chain(FeatureItem::ALL) {
+            if !normalized.contains(&item) {
+                normalized.push(item);
             }
         }
-        let mut y = [0.0; WidgetKind::COUNT];
-        for (i, kind) in normalized.iter().enumerate() {
-            y[kind.index()] = TOP + i as f32 * STEP;
+        let mut y = [0.0; COUNT];
+        for (i, item) in normalized.iter().enumerate() {
+            y[item.index()] = TOP + i as f32 * STEP;
         }
         Self {
             order: normalized,
@@ -35,23 +36,23 @@ impl Sidebar {
         }
     }
 
-    pub fn begin(&mut self, kind: WidgetKind, pointer: f32) {
-        self.floating = Some(kind);
+    pub fn begin(&mut self, item: FeatureItem, pointer: f32) {
+        self.floating = Some(item);
         self.dragging = true;
-        self.grab = pointer - self.y[kind.index()];
+        self.grab = pointer - self.y[item.index()];
     }
 
     pub fn move_to(&mut self, pointer: f32) {
-        let Some(kind) = self.floating.filter(|_| self.dragging) else {
+        let Some(item) = self.floating.filter(|_| self.dragging) else {
             return;
         };
-        let y = (pointer - self.grab).clamp(TOP, TOP + (WidgetKind::COUNT - 1) as f32 * STEP);
-        self.y[kind.index()] = y;
+        let y = (pointer - self.grab).clamp(TOP, TOP + (COUNT - 1) as f32 * STEP);
+        self.y[item.index()] = y;
         let slot = ((y - TOP) / STEP).round() as usize;
-        let old = self.order.iter().position(|&k| k == kind).unwrap();
+        let old = self.order.iter().position(|&i| i == item).unwrap();
         if old != slot {
             self.order.remove(old);
-            self.order.insert(slot, kind);
+            self.order.insert(slot, item);
         }
     }
 
@@ -59,7 +60,7 @@ impl Sidebar {
         self.dragging = false;
     }
 
-    pub fn cancel(&mut self, saved: &[WidgetKind]) {
+    pub fn cancel(&mut self, saved: &[FeatureItem]) {
         self.order = Self::new(saved).order;
         self.finish();
     }
@@ -68,12 +69,12 @@ impl Sidebar {
     pub fn advance(&mut self, dt: f32) -> bool {
         let t = 1.0 - (-24.0 * dt.clamp(0.0, 0.05)).exp();
         let mut moving = false;
-        for (slot, kind) in self.order.iter().enumerate() {
-            if self.dragging && self.floating == Some(*kind) {
+        for (slot, item) in self.order.iter().enumerate() {
+            if self.dragging && self.floating == Some(*item) {
                 continue;
             }
             let target = TOP + slot as f32 * STEP;
-            let y = &mut self.y[kind.index()];
+            let y = &mut self.y[item.index()];
             *y += (target - *y) * t;
             if (target - *y).abs() < 0.05 {
                 *y = target;
@@ -98,23 +99,26 @@ impl Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::WidgetKind as K;
+
     #[test]
     fn drag_crosses_multiple_slots_and_settles_without_overshoot() {
-        let mut s = Sidebar::new(&WidgetKind::ALL);
-        s.begin(WidgetKind::Resource, TOP + 12.0);
+        let mut s = Sidebar::new(&FeatureItem::ALL);
+        s.begin(FeatureItem::Widget(K::Resource), TOP + 12.0);
         s.move_to(10000.0);
         assert_eq!(
             s.order,
             [
-                WidgetKind::Network,
-                WidgetKind::Weather,
-                WidgetKind::Clipboard,
-                WidgetKind::Battery,
-                WidgetKind::Calendar,
-                WidgetKind::Resource
+                FeatureItem::Widget(K::Network),
+                FeatureItem::Widget(K::Weather),
+                FeatureItem::Widget(K::Clipboard),
+                FeatureItem::Widget(K::Battery),
+                FeatureItem::Widget(K::Calendar),
+                FeatureItem::Primary,
+                FeatureItem::Widget(K::Resource)
             ]
         );
-        assert_eq!(s.y[0], TOP + 5.0 * STEP);
+        assert_eq!(s.y[0], TOP + 6.0 * STEP);
         s.advance(1.0 / 60.0);
         assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
         s.finish();
@@ -125,24 +129,29 @@ mod tests {
         assert!(s.floating.is_none());
         assert_eq!(s.y[1], TOP);
     }
+
     #[test]
     fn cancel_restores_saved_order_and_normalizes_missing_entries() {
-        let mut s = Sidebar::new(&[WidgetKind::Weather, WidgetKind::Weather]);
+        let mut s = Sidebar::new(&[
+            FeatureItem::Widget(K::Weather),
+            FeatureItem::Widget(K::Weather),
+        ]);
         assert_eq!(
             s.order,
             [
-                WidgetKind::Weather,
-                WidgetKind::Resource,
-                WidgetKind::Network,
-                WidgetKind::Clipboard,
-                WidgetKind::Battery,
-                WidgetKind::Calendar
+                FeatureItem::Widget(K::Weather),
+                FeatureItem::Widget(K::Resource),
+                FeatureItem::Widget(K::Network),
+                FeatureItem::Widget(K::Clipboard),
+                FeatureItem::Widget(K::Battery),
+                FeatureItem::Widget(K::Calendar),
+                FeatureItem::Primary
             ]
         );
-        s.begin(WidgetKind::Weather, TOP);
+        s.begin(FeatureItem::Widget(K::Weather), TOP);
         s.move_to(TOP + 2.0 * STEP);
-        s.cancel(&[WidgetKind::Weather]);
-        assert_eq!(s.order[0], WidgetKind::Weather);
+        s.cancel(&[FeatureItem::Widget(K::Weather)]);
+        assert_eq!(s.order[0], FeatureItem::Widget(K::Weather));
         assert!(!s.dragging);
     }
 }

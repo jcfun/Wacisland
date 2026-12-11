@@ -70,8 +70,8 @@ use crate::weather::{
     WeatherPrimaryLayout, WeatherProvider,
 };
 use crate::widgets::{
-    NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
-    WidgetKind,
+    FeatureItem, NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle,
+    ResourceWidgetStyle, WidgetKind,
 };
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
@@ -802,6 +802,7 @@ pub enum ResetField {
     BatteryStyle,
     BatteryExpandedStyle,
     CalendarWidgetEnabled,
+    PrimaryZoneEnabled,
 }
 
 impl ResetField {
@@ -960,6 +961,10 @@ impl ResetField {
                     || (cfg.widget_expand_enabled
                         && cfg.calendar_expand_mode != def.calendar_expand_mode)
             }
+            Self::PrimaryZoneEnabled => {
+                cfg.primary_zone_enabled != def.primary_zone_enabled
+                    || cfg.primary_zone_position != def.primary_zone_position
+            }
         }
     }
 
@@ -1111,6 +1116,11 @@ impl ResetField {
                 cfg.set_widget_enabled(WidgetKind::Calendar, def.calendar_widget_enabled);
                 cfg.calendar_expand_mode = def.calendar_expand_mode;
             }
+            Self::PrimaryZoneEnabled => {
+                cfg.primary_zone_enabled = def.primary_zone_enabled;
+                cfg.primary_zone_position = def.primary_zone_position;
+                cfg.sync_feature_order();
+            }
         }
         true
     }
@@ -1134,7 +1144,7 @@ pub enum ControlId {
     BtnMinimize,
     BtnClose,
     Nav(SettingsTab),
-    SidebarGrip(WidgetKind),
+    SidebarGrip(FeatureItem),
     SearchInput,
     SearchClear,
     SearchResult(usize),
@@ -1186,6 +1196,7 @@ pub enum ControlId {
     ToggleBatteryWidget,
     SelectBatteryStyle(BatteryWidgetStyle),
     ToggleCalendarWidget,
+    TogglePrimaryZone,
     BtnCalendarToggleComposer,
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
@@ -1198,10 +1209,6 @@ pub enum ControlId {
     InputWeather(WeatherInputField),
     BtnWeatherSearchCity,
     SelectWeatherCity(usize),
-    BtnWidgetOrderPrev(WidgetKind),
-    BtnWidgetOrderNext(WidgetKind),
-    BtnPrimaryOrderPrev,
-    BtnPrimaryOrderNext,
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
     BtnUiFontSizeMinus,
@@ -1465,7 +1472,7 @@ impl SettingsWindow {
                 zones: Vec::with_capacity(64),
                 hovered: None,
                 dragging_slider: None,
-                sidebar: sidebar::Sidebar::new(&cfg.sidebar_order),
+                sidebar: sidebar::Sidebar::new(&cfg.feature_order()),
                 sidebar_tick: Instant::now(),
                 search_text: String::new(),
                 search_focused: false,
@@ -1690,6 +1697,7 @@ impl SettingsWindow {
                     | ControlId::ToggleBatteryWidget
                     | ControlId::SelectBatteryStyle(_)
                     | ControlId::ToggleCalendarWidget
+                    | ControlId::TogglePrimaryZone
                     | ControlId::BtnCalendarToggleComposer
                     | ControlId::BtnCalendarCancelComposer
                     | ControlId::BtnCalendarFilter(_)
@@ -1702,10 +1710,6 @@ impl SettingsWindow {
                     | ControlId::InputWeather(_)
                     | ControlId::BtnWeatherSearchCity
                     | ControlId::SelectWeatherCity(_)
-                    | ControlId::BtnWidgetOrderPrev(_)
-                    | ControlId::BtnWidgetOrderNext(_)
-                    | ControlId::BtnPrimaryOrderPrev
-                    | ControlId::BtnPrimaryOrderNext
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::BtnUiFontSizeMinus
@@ -2364,6 +2368,12 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Calendar widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
+            ControlId::TogglePrimaryZone => {
+                cfg.primary_zone_enabled = !cfg.primary_zone_enabled;
+                cfg.sync_feature_order();
+                logger::info("SETTINGS", &format!("Primary zone -> {}", cfg.primary_zone_enabled));
+                SettingsAction::ConfigChanged
+            }
             ControlId::BtnCalendarToggleComposer => {
                 self.cal_composer_open = !self.cal_composer_open;
                 self.cal_editing_id = None;
@@ -2525,34 +2535,6 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
-            ControlId::BtnWidgetOrderPrev(kind) => {
-                if cfg.move_widget_order(kind, -1) {
-
-                    return SettingsAction::ConfigChanged;
-                }
-                SettingsAction::None
-            }
-            ControlId::BtnWidgetOrderNext(kind) => {
-                if cfg.move_widget_order(kind, 1) {
-
-                    return SettingsAction::ConfigChanged;
-                }
-                SettingsAction::None
-            }
-            ControlId::BtnPrimaryOrderPrev => {
-                if cfg.move_primary_zone_order(-1) {
-                    logger::info("SETTINGS", &format!("Primary zone order -> {}", cfg.primary_zone_order));
-                    return SettingsAction::ConfigChanged;
-                }
-                SettingsAction::None
-            }
-            ControlId::BtnPrimaryOrderNext => {
-                if cfg.move_primary_zone_order(1) {
-                    logger::info("SETTINGS", &format!("Primary zone order -> {}", cfg.primary_zone_order));
-                    return SettingsAction::ConfigChanged;
-                }
-                SettingsAction::None
-            }
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
@@ -2647,8 +2629,8 @@ impl SettingsWindow {
     pub fn on_lbutton_up(&mut self, cfg: &mut AppConfig) -> bool {
         if self.sidebar.dragging {
             self.sidebar.finish();
-            if cfg.sidebar_order != self.sidebar.order {
-                cfg.sidebar_order.clone_from(&self.sidebar.order);
+            if cfg.feature_order() != self.sidebar.order {
+                cfg.apply_feature_order(&self.sidebar.order);
                 cfg.save();
             }
             unsafe { let _ = ReleaseCapture(); }
@@ -2667,7 +2649,7 @@ impl SettingsWindow {
 
     pub fn cancel_sidebar_drag(&mut self, cfg: &AppConfig) -> bool {
         if !self.sidebar.dragging { return false; }
-        self.sidebar.cancel(&cfg.sidebar_order);
+        self.sidebar.cancel(&cfg.feature_order());
         unsafe { let _ = ReleaseCapture(); }
         true
     }
@@ -2748,7 +2730,7 @@ impl SettingsWindow {
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
-                SettingsTab::WidgetLyrics => 5 + WidgetKind::COUNT,
+                SettingsTab::WidgetLyrics => 5 + cfg.primary_zone_position,
             };
             (rank, *index)
         });
@@ -2770,28 +2752,31 @@ impl SettingsWindow {
         unsafe { self.dc.PopAxisAlignedClip(); }
     }
 
-    fn render_sidebar_features(&mut self, theme: Theme) {
+    fn render_sidebar_features(&mut self, theme: Theme, cfg: &AppConfig) {
         // Draw the lifted row last, above siblings and their hit zones.
-        let mut order = [WidgetKind::Resource; WidgetKind::COUNT];
+        let mut order = [FeatureItem::Primary; FeatureItem::COUNT];
         let mut n = 0;
-        for &kind in &self.sidebar.order {
-            if self.sidebar.floating != Some(kind) { order[n] = kind; n += 1; }
+        for &item in &self.sidebar.order {
+            if self.sidebar.floating != Some(item) { order[n] = item; n += 1; }
         }
-        if let Some(kind) = self.sidebar.floating { order[n] = kind; }
-        for kind in order {
-            let (tab, icon) = match kind {
-                WidgetKind::Resource => (SettingsTab::WidgetResource, IconKind::Cpu),
-                WidgetKind::Network => (SettingsTab::WidgetNetwork, IconKind::Network),
-                WidgetKind::Weather => (SettingsTab::WidgetWeather, IconKind::Weather),
-                WidgetKind::Clipboard => (SettingsTab::WidgetClipboard, IconKind::Log),
-                WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
-                WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
+        if let Some(item) = self.sidebar.floating { order[n] = item; }
+        for item in order {
+            let (tab, icon, label) = match item {
+                FeatureItem::Widget(WidgetKind::Resource) => (SettingsTab::WidgetResource, IconKind::Cpu, WidgetKind::Resource.label_zh()),
+                FeatureItem::Widget(WidgetKind::Network) => (SettingsTab::WidgetNetwork, IconKind::Network, WidgetKind::Network.label_zh()),
+                FeatureItem::Widget(WidgetKind::Weather) => (SettingsTab::WidgetWeather, IconKind::Weather, WidgetKind::Weather.label_zh()),
+                FeatureItem::Widget(WidgetKind::Clipboard) => (SettingsTab::WidgetClipboard, IconKind::Log, WidgetKind::Clipboard.label_zh()),
+                FeatureItem::Widget(WidgetKind::Battery) => (SettingsTab::WidgetBattery, IconKind::Power, WidgetKind::Battery.label_zh()),
+                FeatureItem::Widget(WidgetKind::Calendar) => (SettingsTab::WidgetCalendar, IconKind::Calendar, WidgetKind::Calendar.label_zh()),
+                FeatureItem::Primary => (SettingsTab::WidgetLyrics, IconKind::Lyrics, "歌词与待机"),
             };
-            let lift = if self.sidebar.floating == Some(kind) { self.sidebar.lift } else { 0.0 };
-            let nr = Rect { x: 8.0, y: self.sidebar.y[kind.index()], w: 156.0, h: 30.0 };
+            // Turning the primary zone switch off removes it from drag ordering.
+            let disabled = item == FeatureItem::Primary && !cfg.primary_zone_enabled;
+            let lift = if self.sidebar.floating == Some(item) { self.sidebar.lift } else { 0.0 };
+            let nr = Rect { x: 8.0, y: self.sidebar.y[item.index()], w: 156.0, h: 30.0 };
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
-                || self.hovered == Some(ControlId::SidebarGrip(kind));
+                || (!disabled && self.hovered == Some(ControlId::SidebarGrip(item)));
             if lift > 0.0 {
                 // Small layered falloff avoids a blur bitmap/effect allocation.
                 for pad in (1..=5).rev() {
@@ -2816,46 +2801,25 @@ impl SettingsWindow {
                         a: lift, ..theme.text_primary });
             }
             self.svg.draw(&self.dc, icon, nr.x + 18.0, nr.y + 15.0, 14.0,
-                if active { theme.icon_primary } else { theme.icon_muted }, 1.0);
-            draw_text_s(&self.dc, kind.label_zh(), &self.fmt_nav,
+                if active { theme.icon_primary } else { theme.icon_muted },
+                if disabled { 0.45 } else { 1.0 });
+            draw_text_s(&self.dc, label, &self.fmt_nav,
                 Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
-                if active { theme.text_primary } else { theme.text_secondary });
+                if disabled { theme.text_muted }
+                else if active { theme.text_primary } else { theme.text_secondary });
             // Two rounded bars with a generous 26 DIP grab target.
-            for offset in [-2.0, 2.0] {
-                fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
-                    y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
+            if !disabled {
+                for offset in [-2.0, 2.0] {
+                    fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
+                        y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
+                }
             }
             self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
-            self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
-                rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
+            if !disabled {
+                self.zones.push(HitZone { id: ControlId::SidebarGrip(item),
+                    rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
+            }
         }
-
-        // Fixed entry pinned below the draggable feature list: the lyrics / idle
-        // zone has its own page in the Feature Zone but is not a widget itself.
-        let pz_tab = SettingsTab::WidgetLyrics;
-        let pz_nr = Rect {
-            x: 8.0,
-            y: sidebar::TOP + WidgetKind::COUNT as f32 * sidebar::STEP,
-            w: 156.0,
-            h: 30.0,
-        };
-        let pz_active = self.active_tab == pz_tab;
-        let pz_hovered = self.hovered == Some(ControlId::Nav(pz_tab));
-        if pz_active {
-            fill_rr(&self.dc, pz_nr, 5.0, theme.active_bg);
-        } else if pz_hovered {
-            fill_rr(&self.dc, pz_nr, 5.0, theme.hover_bg);
-        }
-        if pz_active {
-            fill_rr(&self.dc, Rect { x: pz_nr.x + 1.5, y: pz_nr.y + 7.5, w: 2.5, h: 15.0 },
-                1.25, theme.accent);
-        }
-        self.svg.draw(&self.dc, IconKind::Lyrics, pz_nr.x + 18.0, pz_nr.y + 15.0, 14.0,
-            if pz_active { theme.icon_primary } else { theme.icon_muted }, 1.0);
-        draw_text_s(&self.dc, "歌词与待机", &self.fmt_nav,
-            Rect { x: pz_nr.x + 34.0, y: pz_nr.y, w: pz_nr.w - 40.0, h: pz_nr.h },
-            if pz_active { theme.text_primary } else { theme.text_secondary });
-        self.zones.push(HitZone { id: ControlId::Nav(pz_tab), rect: pz_nr });
     }
 
     /// Rebuilds cached DirectWrite formats when the shared UI font changed at runtime.
@@ -2901,8 +2865,8 @@ impl SettingsWindow {
             unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
             return;
         }
-        if self.sidebar.floating.is_none() && self.sidebar.order != cfg.sidebar_order {
-            self.sidebar = sidebar::Sidebar::new(&cfg.sidebar_order);
+        if self.sidebar.floating.is_none() && self.sidebar.order != cfg.feature_order() {
+            self.sidebar = sidebar::Sidebar::new(&cfg.feature_order());
         }
         let now = Instant::now();
         let moving = self.sidebar.advance(now.duration_since(self.sidebar_tick).as_secs_f32());
@@ -3139,7 +3103,7 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            self.render_sidebar_features(theme);
+            self.render_sidebar_features(theme, cfg);
 
             // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
@@ -3196,7 +3160,7 @@ impl SettingsWindow {
 
             let target_title = self.search_highlight.map(|(index, _, _)| match search::ITEMS[index].1 {
                 "展开延迟" => "展开方式", "收缩延迟" => "收缩方式",
-                "组件排序" => "灵动岛显示排序", title => title,
+                title => title,
             });
             components::begin_search_trace(target_title);
             if !search::normalize(&self.search_text).is_empty() {
@@ -5732,17 +5696,7 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(exp_card, ResetField::ResourceExpandedStyle, cfg, theme, clip_top);
 
-        // Order control card (< >)
-        let order_y = exp_card.y + exp_card.h + 10.0;
-        self.render_widget_order_card(
-            cx,
-            order_y,
-            cw,
-            WidgetKind::Resource,
-            cfg,
-            theme,
-        );
-        let total_bottom = order_y + 48.0 + self.scroll_y;
+        let total_bottom = exp_card.y + exp_card.h + self.scroll_y;
         self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -6077,16 +6031,6 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
         self.push_reset_btn(exp_card, ResetField::NetworkExpandedStyle, cfg, theme);
-
-        // Order control card (< >)
-        self.render_widget_order_card(
-            cx,
-            exp_card.y + exp_card.h + 12.0,
-            cw,
-            WidgetKind::Network,
-            cfg,
-            theme,
-        );
     }
 
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
@@ -6922,11 +6866,7 @@ impl SettingsWindow {
             clip_top,
         );
 
-        y += card3.h + 10.0;
-
-        // Card 4: Island display ordering (< >)
-        self.render_widget_order_card(cx, y, cw, WidgetKind::Weather, cfg, theme);
-        let total_bottom = y + 48.0 + self.scroll_y;
+        let total_bottom = y + card3.h + self.scroll_y;
         self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -7212,16 +7152,6 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
         self.push_reset_btn(exp_card, ResetField::ClipboardExpandedStyle, cfg, theme);
-
-        // Card 4: Island display ordering (< >)
-        self.render_widget_order_card(
-            cx,
-            exp_card.y + exp_card.h + 12.0,
-            cw,
-            WidgetKind::Clipboard,
-            cfg,
-            theme,
-        );
     }
 
     fn render_battery_widget_tab(
@@ -7432,16 +7362,6 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
         self.push_reset_btn(exp_card, ResetField::BatteryExpandedStyle, cfg, theme);
-
-        // Card 4: Island display ordering (< >)
-        self.render_widget_order_card(
-            cx,
-            exp_card.y + exp_card.h + 12.0,
-            cw,
-            WidgetKind::Battery,
-            cfg,
-            theme,
-        );
     }
 
     fn render_calendar_widget_tab(
@@ -7831,7 +7751,6 @@ impl SettingsWindow {
                 Rect { x: cx + 2.0, y: list_start_y + 6.0, w: cw, h: 18.0 },
                 theme.text_muted,
             );
-            y = list_start_y + list_h;
         } else {
             let first_vis = (((clip_top - list_start_y) / row_step).floor().max(0.0) as usize)
                 .min(filtered.len());
@@ -7948,12 +7867,7 @@ impl SettingsWindow {
                     );
                 }
             }
-            y = list_start_y + list_h;
         }
-        y += 14.0;
-
-        // Section 5: Island display ordering (< >)
-        self.render_widget_order_card(cx, y, cw, WidgetKind::Calendar, cfg, theme);
 
         unsafe {
             self.dc.PopAxisAlignedClip();
@@ -8044,9 +7958,9 @@ impl SettingsWindow {
         );
     }
 
-    /// Feature Zone page for the always-present lyrics / idle (primary) zone.
-    /// It deliberately exposes one setting only: where that zone sits inside
-    /// the expanded widget sequence.
+    /// Feature Zone page for the default lyrics / idle (primary) zone.
+    /// Like the other feature pages it exposes one master "enable display" row;
+    /// the ordering itself is done by dragging the Feature Zone rows.
     fn render_lyrics_widget_tab(
         &mut self,
         cx: f32,
@@ -8058,159 +7972,27 @@ impl SettingsWindow {
             &self.dc, "歌词与待机", &self.fmt_page_title,
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
-        draw_text_s(
-            &self.dc, "调整默认歌词与待机区域在灵动岛功能组件中的显示位置", &self.fmt_row_sub,
-            Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
-        );
 
-        let card = Rect { x: cx, y: 56.0, w: cw, h: 48.0 };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: 46.0 };
         draw_card(&self.dc, card, theme);
-        let count = cfg.widget_order.len();
-        let pos = cfg.primary_zone_order_clamped();
-        let subtitle = if count == 0 {
-            "开启任意功能组件后，可调整歌词与待机显示在组件列表中的位置".to_string()
-        } else {
-            format!("当前第 {} 项（共 {} 项），用左右箭头调整", pos + 1, count + 1)
-        };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, card, IconKind::Order,
-            "灵动岛显示排序", &subtitle,
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 106.0,
+            &self.dc, &mut self.svg, card, IconKind::Lyrics,
+            "开启歌词与待机显示",
+            "开启后可与其他功能组件一起拖动横线调整灵动岛显示顺序",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-
-        let next_rect = Rect {
-            x: card.x + card.w - 14.0 - 28.0,
-            y: card.y + (card.h - 24.0) * 0.5,
-            w: 28.0,
-            h: 24.0,
+        let toggle = Rect {
+            x: card.x + card.w - 78.0,
+            y: card.y + (card.h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
         };
-        let prev_rect = Rect {
-            x: next_rect.x - 6.0 - 28.0,
-            y: next_rect.y,
-            w: 28.0,
-            h: 24.0,
-        };
-        for (rect, id, icon, enabled) in [
-            (prev_rect, ControlId::BtnPrimaryOrderPrev, IconKind::ChevronLeft, pos > 0),
-            (next_rect, ControlId::BtnPrimaryOrderNext, IconKind::ChevronRight, pos < count),
-        ] {
-            if enabled && rect.y + rect.h > 48.0 && rect.y < SETTINGS_H_DIP - 10.0 {
-                self.zones.push(HitZone { id, rect });
-            }
-            let hovered = enabled && self.hovered == Some(id);
-            fill_rr(
-                &self.dc, rect, 5.0,
-                if hovered { theme.hover_bg } else { theme.pill_bg },
-            );
-            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
-            self.svg.draw(
-                &self.dc, icon,
-                rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, 13.0,
-                if enabled { theme.icon_primary } else { theme.icon_muted },
-                if enabled { 0.95 } else { 0.35 },
-            );
-        }
-    }
-
-    fn render_widget_order_card(
-        &mut self,
-        cx: f32,
-        y: f32,
-        cw: f32,
-        kind: WidgetKind,
-        cfg: &AppConfig,
-        theme: &Theme,
-    ) {
-        let card = Rect {
-            x: cx,
-            y,
-            w: cw,
-            h: 48.0,
-        };
-        draw_card(&self.dc, card, theme);
-        let pos = cfg.widget_order_position(kind);
-        let subtitle = match pos {
-            Some((rank, total)) if total > 1 => {
-                format!("当前第 {} 位（共 {} 项），可与其余已开启功能调换位置", rank, total)
-            }
-            Some((rank, _)) => format!("当前第 {} 位（仅此 1 项已开启，开启更多功能后可排序）", rank),
-            None => "开启该功能后按开启顺序自动登记，支持手动调整左右顺位".to_string(),
-        };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            card,
-            IconKind::Order,
-            "灵动岛显示排序",
-            &subtitle,
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            106.0,
+        self.zones.push(HitZone { id: ControlId::TogglePrimaryZone, rect: toggle });
+        draw_toggle(
+            &self.dc, toggle, cfg.primary_zone_enabled,
+            self.hovered == Some(ControlId::TogglePrimaryZone), theme,
         );
-
-        let can_prev = pos.is_some_and(|(rank, _)| rank > 1);
-        let can_next = pos.is_some_and(|(rank, total)| rank < total);
-
-        let btn_w = 28.0;
-        let btn_h = 24.0;
-        let btn_y = card.y + (card.h - btn_h) * 0.5;
-        let next_rect = Rect {
-            x: card.x + card.w - 14.0 - btn_w,
-            y: btn_y,
-            w: btn_w,
-            h: btn_h,
-        };
-        let prev_rect = Rect {
-            x: next_rect.x - 6.0 - btn_w,
-            y: btn_y,
-            w: btn_w,
-            h: btn_h,
-        };
-
-        for (rect, id, icon, enabled) in [
-            (
-                prev_rect,
-                ControlId::BtnWidgetOrderPrev(kind),
-                IconKind::ChevronLeft,
-                can_prev,
-            ),
-            (
-                next_rect,
-                ControlId::BtnWidgetOrderNext(kind),
-                IconKind::ChevronRight,
-                can_next,
-            ),
-        ] {
-            if enabled && rect.y + rect.h > 48.0 && rect.y < SETTINGS_H_DIP - 10.0 {
-                self.zones.push(HitZone { id, rect });
-            }
-            let hovered = enabled && self.hovered == Some(id);
-            fill_rr(
-                &self.dc,
-                rect,
-                5.0,
-                if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
-            self.svg.draw(
-                &self.dc,
-                icon,
-                rect.x + rect.w * 0.5,
-                rect.y + rect.h * 0.5,
-                13.0,
-                if enabled {
-                    theme.icon_primary
-                } else {
-                    theme.icon_muted
-                },
-                if enabled { 0.95 } else { 0.35 },
-            );
-        }
+        self.push_reset_btn(card, ResetField::PrimaryZoneEnabled, cfg, theme);
     }
 
     fn push_reset_btn(&mut self, row: Rect, field: ResetField, cfg: &AppConfig, theme: &Theme) {

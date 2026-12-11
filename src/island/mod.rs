@@ -3609,12 +3609,22 @@ mod pager_tests {
     #[test]
     fn unified_pages_prioritize_media_sessions_then_expandable_widgets_in_island_order() {
         use crate::smtc::SmtcSessionEntry;
-        use crate::widgets::{ExpandedTarget, WidgetKind};
+        use crate::widgets::{ExpandedTarget, FeatureItem, WidgetKind};
 
         let mut cfg = AppConfig::default();
         cfg.set_widget_enabled(WidgetKind::Weather, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
+        // Feature Zone drag order is the island order; pin it explicitly.
+        cfg.apply_feature_order(&[
+            FeatureItem::Widget(WidgetKind::Weather),
+            FeatureItem::Primary,
+            FeatureItem::Widget(WidgetKind::Network),
+            FeatureItem::Widget(WidgetKind::Resource),
+            FeatureItem::Widget(WidgetKind::Clipboard),
+            FeatureItem::Widget(WidgetKind::Battery),
+            FeatureItem::Widget(WidgetKind::Calendar),
+        ]);
         // Disable interaction on Resource -> excluded from paging; PageOnly on Network -> included!
         cfg.resource_expand_mode = crate::config::WidgetExpandMode::Disabled;
         cfg.network_expand_mode = crate::config::WidgetExpandMode::PageOnly;

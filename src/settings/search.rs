@@ -264,11 +264,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "悬停或点击资源区域时展开的详细硬件卡片样式",
     ),
     (
-        SettingsTab::WidgetResource,
-        "组件排序",
-        "灵动岛组件显示顺序",
-    ),
-    (
         SettingsTab::WidgetNetwork,
         "开启网络监控",
         "在灵动岛右侧独立显示实时上传与下载速度，不改变灵动岛高度",
@@ -294,7 +289,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "展开态卡片布局",
         "悬停或点击网络区域时展开的流量与吞吐卡片样式",
     ),
-    (SettingsTab::WidgetNetwork, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetWeather,
         "开启天气显示",
@@ -340,7 +334,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "展开态天气卡片布局",
         "悬停或点击天气区域时展开的动态气象卡片样式",
     ),
-    (SettingsTab::WidgetWeather, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetClipboard,
         "开启剪贴板",
@@ -361,7 +354,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "展开态卡片布局",
         "悬停、点击或翻页至剪贴板时的平面黑白卡片布局",
     ),
-    (SettingsTab::WidgetClipboard, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetBattery,
         "开启设备电量",
@@ -377,7 +369,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "展开态卡片布局",
         "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
     ),
-    (SettingsTab::WidgetBattery, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetCalendar,
         "开启日历日程",
@@ -393,11 +384,10 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "本地日程管理",
         "快速新增、重复与管理本地日程",
     ),
-    (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetLyrics,
-        "组件排序",
-        "歌词与待机区在灵动岛功能组件中的显示位置",
+        "开启歌词与待机显示",
+        "开启后可与其他功能组件一起拖动横线调整灵动岛显示顺序",
     ),
 ];
 
@@ -579,6 +569,6 @@ mod visibility_tests {
         assert!(!visible(&cfg, SettingsTab::Media, "时间与日期"));
         cfg.resource_widget_enabled = false;
         assert!(visible(&cfg, SettingsTab::WidgetResource, "显示 CPU 占用"));
-        assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
+        assert!(visible(&cfg, SettingsTab::WidgetLyrics, "开启歌词与待机显示"));
     }
 }

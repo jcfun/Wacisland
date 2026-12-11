@@ -99,6 +99,37 @@ impl WidgetKind {
     }
 }
 
+/// A draggable row in the settings Feature Zone. The drag order of these rows
+/// is the single source of truth for the island's display order, including the
+/// position of the default lyrics / idle (primary) zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeatureItem {
+    Widget(WidgetKind),
+    Primary,
+}
+
+impl FeatureItem {
+    pub const COUNT: usize = WidgetKind::COUNT + 1;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Widget(WidgetKind::Resource),
+        Self::Widget(WidgetKind::Network),
+        Self::Widget(WidgetKind::Weather),
+        Self::Widget(WidgetKind::Clipboard),
+        Self::Widget(WidgetKind::Battery),
+        Self::Widget(WidgetKind::Calendar),
+        Self::Primary,
+    ];
+
+    /// Stable identity index, independent of the current drag order.
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Widget(kind) => kind.index(),
+            Self::Primary => WidgetKind::COUNT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CalendarHit {
     #[default]
@@ -7873,7 +7904,8 @@ mod tests {
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
         assert!(f0.slot_x[WidgetKind::Network.index()] > 120.0);
 
-        assert!(cfg.move_widget_order(WidgetKind::Network, -1));
+        // A Feature Zone drag reorders the derived widget_order directly.
+        cfg.widget_order.swap(0, 1);
         let (f1, active) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, true);
         assert!(active);
         assert!(f1.slot_x[WidgetKind::Resource.index()] > 0.0);

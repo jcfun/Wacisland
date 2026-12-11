@@ -1417,6 +1417,16 @@ unsafe extern "system" fn settings_wndproc(
                 if sw.on_lbutton_up(&mut app.cfg) {
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    // A finished Feature Zone drag changes the island layout too.
+                    app.island.mark_dirty();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                     app.schedule_memory_trim(4);
                 }
                 handled = true;

@@ -12,8 +12,8 @@ use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
 };
 use crate::widgets::{
-    NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
-    WidgetKind,
+    FeatureItem, NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle,
+    ResourceWidgetStyle, WidgetKind,
 };
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
@@ -406,12 +406,18 @@ pub struct AppConfig {
     pub lyric_transition: LyricTransition,
     /// Remembered non-carousel transition restored automatically when dual-line lyrics is turned off.
     pub lyric_transition_fallback: LyricTransition,
-    // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
+    // Functional widgets on the island, derived from the Feature Zone drag order.
     pub widget_order: Vec<WidgetKind>,
     /// Number of leading widgets drawn before the primary (lyric / idle) zone.
-    /// Clamped to the visible widget count, so 0 = primary leftmost, N = rightmost.
+    /// Derived from the Feature Zone order; 0 = primary leftmost, N = rightmost.
     pub primary_zone_order: usize,
-    /// Settings navigation order, including disabled widgets; independent of island layout.
+    /// Whether the primary zone takes part in the Feature Zone drag ordering.
+    /// When off it stays at the default leftmost position and the row is disabled.
+    pub primary_zone_enabled: bool,
+    /// Index of the primary zone row inside the Feature Zone list (0..=WidgetKind::COUNT).
+    pub primary_zone_position: usize,
+    /// Feature Zone navigation / drag order, including disabled widgets.
+    /// This is the single source of truth for the island display order.
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
     #[serde(
@@ -544,6 +550,8 @@ impl Default for AppConfig {
             lyric_transition_fallback: LyricTransition::SlideBlur,
             widget_order: Vec::new(),
             primary_zone_order: 0,
+            primary_zone_enabled: true,
+            primary_zone_position: 0,
             sidebar_order: WidgetKind::ALL.to_vec(),
             resource_widget_enabled: false,
             resource_expand_mode: WidgetExpandMode::Expandable,
@@ -808,13 +816,13 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
-        self.sync_widget_order();
-        self.clamp_primary_zone_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
         for kind in self.sidebar_order.iter().copied().chain(WidgetKind::ALL) {
             if !order.contains(&kind) { order.push(kind); }
         }
         self.sidebar_order = order;
+        self.primary_zone_position = self.primary_zone_position.min(WidgetKind::COUNT);
+        self.sync_feature_order();
     }
 
     pub fn is_widget_enabled(&self, kind: WidgetKind) -> bool {
@@ -846,33 +854,60 @@ impl AppConfig {
         } else {
             self.widget_order.retain(|&w| w != kind);
         }
-        self.sync_widget_order();
+        self.sync_feature_order();
     }
 
-    /// Reconciles `widget_order` so it contains every enabled widget exactly once
-    /// while preserving user-chosen order.
-    pub fn sync_widget_order(&mut self) {
-        let mut deduped = Vec::with_capacity(self.widget_order.len());
-        for &w in &self.widget_order {
-            if self.is_widget_enabled(w) && !deduped.contains(&w) {
-                deduped.push(w);
-            }
-        }
-        for w in WidgetKind::ALL {
-            if self.is_widget_enabled(w) && !deduped.contains(&w) {
-                deduped.push(w);
-            }
-        }
-        self.widget_order = deduped;
-    }
-
-    /// Returns `(1-based position, total enabled)` for a widget if it is currently enabled.
-    pub fn widget_order_position(&self, kind: WidgetKind) -> Option<(usize, usize)> {
-        let total = self.widget_order.len();
-        self.widget_order
+    /// The Feature Zone rows in their current drag order (7 rows including the
+    /// primary zone). Derived from `sidebar_order` + `primary_zone_position`.
+    pub fn feature_order(&self) -> Vec<FeatureItem> {
+        let mut items: Vec<FeatureItem> = self
+            .sidebar_order
             .iter()
-            .position(|&w| w == kind)
-            .map(|idx| (idx + 1, total))
+            .copied()
+            .map(FeatureItem::Widget)
+            .collect();
+        let pos = self.primary_zone_position.min(items.len());
+        items.insert(pos, FeatureItem::Primary);
+        items
+    }
+
+    /// Applies a new Feature Zone drag order and rebuilds the island layout.
+    pub fn apply_feature_order(&mut self, order: &[FeatureItem]) {
+        self.sidebar_order = order
+            .iter()
+            .filter_map(|item| match item {
+                FeatureItem::Widget(kind) => Some(*kind),
+                FeatureItem::Primary => None,
+            })
+            .collect();
+        self.primary_zone_position = order
+            .iter()
+            .position(|item| *item == FeatureItem::Primary)
+            .unwrap_or(0);
+        self.sync_feature_order();
+    }
+
+    /// Feature Zone drag order is the only source of truth for the island layout:
+    /// `widget_order` mirrors enabled widgets in `sidebar_order`, and the primary
+    /// zone insertion point follows its row position. Disabling the primary zone
+    /// pins it back to the default leftmost slot.
+    pub fn sync_feature_order(&mut self) {
+        self.widget_order = self
+            .sidebar_order
+            .iter()
+            .copied()
+            .filter(|&kind| self.is_widget_enabled(kind))
+            .collect();
+        let pos = self.primary_zone_position.min(self.sidebar_order.len());
+        self.primary_zone_order = if self.primary_zone_enabled {
+            self.sidebar_order[..pos]
+                .iter()
+                .filter(|&&kind| self.is_widget_enabled(kind))
+                .count()
+        } else {
+            0
+        };
+        self.clamp_primary_zone_order();
     }
 
     /// Number of widgets currently drawn before the primary lyric/idle zone.
@@ -882,47 +917,6 @@ impl AppConfig {
 
     pub fn clamp_primary_zone_order(&mut self) {
         self.primary_zone_order = self.primary_zone_order_clamped();
-    }
-
-    /// Moves the primary lyric/idle zone one slot left (`delta < 0`) or right (`delta > 0`).
-    pub fn move_primary_zone_order(&mut self, delta: i32) -> bool {
-        self.clamp_primary_zone_order();
-        let total = self.widget_order.len();
-        let cur = self.primary_zone_order;
-        let next = if delta < 0 {
-            cur.checked_sub(1)
-        } else if delta > 0 && cur < total {
-            Some(cur + 1)
-        } else {
-            None
-        };
-        if let Some(n) = next {
-            self.primary_zone_order = n;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Moves an enabled widget left (`delta < 0`) or right (`delta > 0`) in `widget_order`.
-    pub fn move_widget_order(&mut self, kind: WidgetKind, delta: i32) -> bool {
-        self.sync_widget_order();
-        let Some(idx) = self.widget_order.iter().position(|&w| w == kind) else {
-            return false;
-        };
-        let target = if delta < 0 {
-            idx.checked_sub(1)
-        } else if delta > 0 && idx + 1 < self.widget_order.len() {
-            Some(idx + 1)
-        } else {
-            None
-        };
-        if let Some(next_idx) = target {
-            self.widget_order.swap(idx, next_idx);
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -1255,33 +1249,41 @@ mod tests {
     }
 
     #[test]
-    fn widget_order_follows_fifo_enable_and_supports_manual_swap() {
+    fn widget_order_follows_feature_zone_drag_order() {
+        use crate::widgets::FeatureItem as F;
         let mut cfg = AppConfig::default();
         assert!(cfg.widget_order.is_empty());
 
-        // Enable Network first, then Resource -> Network appears first
+        // Enabling widgets never changes their Feature Zone relative order.
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
-        assert_eq!(cfg.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
-        assert_eq!(cfg.widget_order_position(WidgetKind::Network), Some((1, 2)));
-        assert_eq!(cfg.widget_order_position(WidgetKind::Resource), Some((2, 2)));
-
-        // Move Resource left (<) -> swaps ahead of Network
-        assert!(cfg.move_widget_order(WidgetKind::Resource, -1));
         assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
-        assert!(!cfg.move_widget_order(WidgetKind::Resource, -1));
 
-        // Round-trip JSON preserves styles and order
+        // Dragging the Feature Zone rows is the only way to reorder them.
+        cfg.apply_feature_order(&[
+            F::Widget(WidgetKind::Network),
+            F::Primary,
+            F::Widget(WidgetKind::Resource),
+            F::Widget(WidgetKind::Weather),
+            F::Widget(WidgetKind::Clipboard),
+            F::Widget(WidgetKind::Battery),
+            F::Widget(WidgetKind::Calendar),
+        ]);
+        assert_eq!(cfg.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+        assert_eq!(cfg.primary_zone_order, 1);
+
+        // Round-trip JSON preserves styles and the drag order.
         cfg.resource_style = ResourceWidgetStyle::Bars;
         cfg.network_style = NetworkWidgetStyle::Meter;
         let json = serde_json::to_string(&cfg).expect("serialize widgets");
         let mut parsed: AppConfig = serde_json::from_str(&json).expect("deserialize widgets");
         parsed.sanitize();
-        assert_eq!(parsed.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
+        assert_eq!(parsed.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+        assert_eq!(parsed.primary_zone_order, 1);
         assert_eq!(parsed.resource_style, ResourceWidgetStyle::Bars);
         assert_eq!(parsed.network_style, NetworkWidgetStyle::Meter);
 
-        // Disabling removes from order; re-enabling appends at the right end
+        // Disabling removes from order; re-enabling restores the Feature Zone position.
         parsed.set_widget_enabled(WidgetKind::Resource, false);
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
         parsed.set_widget_enabled(WidgetKind::Resource, true);
@@ -1289,26 +1291,56 @@ mod tests {
     }
 
     #[test]
-    fn primary_zone_order_moves_and_clamps_to_widget_count() {
+    fn primary_zone_order_follows_feature_zone_position() {
+        use crate::widgets::FeatureItem as F;
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.primary_zone_order, 0);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Weather, true);
-        assert!(cfg.move_primary_zone_order(1));
-        assert_eq!(cfg.primary_zone_order, 1);
-        assert!(cfg.move_primary_zone_order(1));
-        assert!(cfg.move_primary_zone_order(1));
-        assert_eq!(cfg.primary_zone_order, 3);
-        assert!(!cfg.move_primary_zone_order(1));
-        assert!(cfg.move_primary_zone_order(-1));
-        assert_eq!(cfg.primary_zone_order, 2);
 
-        // Disabling widgets shrinks the clamp bound automatically.
+        // Put the primary row after three enabled widgets.
+        cfg.apply_feature_order(&[
+            F::Widget(WidgetKind::Resource),
+            F::Widget(WidgetKind::Network),
+            F::Widget(WidgetKind::Weather),
+            F::Primary,
+            F::Widget(WidgetKind::Clipboard),
+            F::Widget(WidgetKind::Battery),
+            F::Widget(WidgetKind::Calendar),
+        ]);
+        assert_eq!(cfg.primary_zone_position, 3);
+        assert_eq!(cfg.primary_zone_order, 3);
+
+        // Turning the switch off pins the primary zone back to the leftmost slot.
+        cfg.primary_zone_enabled = false;
+        cfg.sanitize();
+        assert_eq!(cfg.primary_zone_order, 0);
+        assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network, WidgetKind::Weather]);
+
+        // Disabling widgets shrinks the insertion point automatically.
+        cfg.primary_zone_enabled = true;
         cfg.set_widget_enabled(WidgetKind::Weather, false);
         cfg.set_widget_enabled(WidgetKind::Network, false);
         cfg.sanitize();
         assert_eq!(cfg.primary_zone_order, 1);
+    }
+
+    #[test]
+    fn primary_zone_switch_defaults_on_and_feature_order_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
+        assert!(legacy.primary_zone_enabled);
+        assert_eq!(legacy.primary_zone_position, 0);
+
+        let mut cfg = AppConfig::default();
+        cfg.primary_zone_position = 2;
+        cfg.primary_zone_enabled = false;
+        let json = serde_json::to_string(&cfg).expect("serialize feature order");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize feature order");
+        assert!(!parsed.primary_zone_enabled);
+        assert_eq!(parsed.primary_zone_position, 2);
+        assert_eq!(parsed.feature_order()[2], FeatureItem::Primary);
+        assert_eq!(parsed.feature_order().len(), FeatureItem::COUNT);
     }
 
     #[test]
