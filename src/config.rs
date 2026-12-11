@@ -428,6 +428,10 @@ pub struct AppConfig {
     pub primary_zone_enabled: bool,
     /// Index of the primary zone row inside the Feature Zone list (0..=WidgetKind::COUNT).
     pub primary_zone_position: usize,
+    /// Interaction mode of the primary (lyric / idle / media) zone on the island,
+    /// mirroring the "可展开 / 仅翻页 / 不交互" dropdown of the other feature items.
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub primary_expand_mode: WidgetExpandMode,
     /// Feature Zone navigation / drag order, including disabled widgets.
     /// This is the single source of truth for the island display order.
     pub sidebar_order: Vec<WidgetKind>,
@@ -565,6 +569,7 @@ impl Default for AppConfig {
             primary_zone_order: 0,
             primary_zone_enabled: true,
             primary_zone_position: 0,
+            primary_expand_mode: WidgetExpandMode::Expandable,
             sidebar_order: WidgetKind::DEFAULT_SIDEBAR_ORDER.to_vec(),
             resource_widget_enabled: false,
             resource_expand_mode: WidgetExpandMode::Expandable,
@@ -638,6 +643,21 @@ impl AppConfig {
                 self.widget_expand_mode_for(kind),
                 WidgetExpandMode::Expandable | WidgetExpandMode::PageOnly
             )
+    }
+
+    /// True if hovering/clicking the primary (lyric / idle / media) zone directly
+    /// opens the media / idle expanded panel. Independent of the global widget
+    /// expand switch, which only governs functional widget cards.
+    pub fn can_direct_expand_primary(&self) -> bool {
+        self.primary_expand_mode == WidgetExpandMode::Expandable
+    }
+
+    /// True if the media / idle expanded panel can be reached by paging.
+    pub fn can_page_primary(&self) -> bool {
+        matches!(
+            self.primary_expand_mode,
+            WidgetExpandMode::Expandable | WidgetExpandMode::PageOnly
+        )
     }
 
     pub fn shows_xiaoyu(&self) -> bool {
@@ -1379,6 +1399,39 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Network, false);
         cfg.sanitize();
         assert_eq!(cfg.primary_zone_order, 1);
+    }
+
+    #[test]
+    fn primary_expand_mode_defaults_expandable_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
+        assert_eq!(legacy.primary_expand_mode, WidgetExpandMode::Expandable);
+        assert!(legacy.can_direct_expand_primary());
+        assert!(legacy.can_page_primary());
+
+        let mut cfg = AppConfig::default();
+        cfg.primary_expand_mode = WidgetExpandMode::PageOnly;
+        assert!(!cfg.can_direct_expand_primary());
+        assert!(cfg.can_page_primary());
+        cfg.primary_expand_mode = WidgetExpandMode::Disabled;
+        assert!(!cfg.can_direct_expand_primary());
+        assert!(!cfg.can_page_primary());
+
+        // The global widget-expand switch only governs functional widget cards.
+        cfg.widget_expand_enabled = false;
+        assert!(!cfg.can_page_widget(WidgetKind::Resource));
+        cfg.primary_expand_mode = WidgetExpandMode::Expandable;
+        assert!(cfg.can_direct_expand_primary());
+        assert!(cfg.can_page_primary());
+
+        let json = serde_json::to_string(&cfg).expect("serialize primary_expand_mode");
+        let parsed: AppConfig =
+            serde_json::from_str(&json).expect("deserialize primary_expand_mode");
+        assert_eq!(parsed.primary_expand_mode, WidgetExpandMode::Expandable);
+
+        // Same legacy bool tolerance as the widget expand modes.
+        let legacy_bool: AppConfig =
+            serde_json::from_str(r#"{"primary_expand_mode":false}"#).expect("deserialize bool");
+        assert_eq!(legacy_bool.primary_expand_mode, WidgetExpandMode::Disabled);
     }
 
     #[test]

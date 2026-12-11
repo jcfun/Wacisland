@@ -135,15 +135,23 @@ pub(super) fn build_expanded_pages(
     current_target: crate::widgets::ExpandedTarget,
 ) -> Vec<ExpandedPage> {
     let mut pages = Vec::with_capacity(media.available_sessions.len().max(1) + crate::widgets::WidgetKind::COUNT);
+    // The primary (media / idle) panel obeys its own expand mode, just like the
+    // functional widget cards do. "不交互" drops it from the pager entirely,
+    // leaving only widget pages (with the Idle fallback below).
+    let primary_pageable = cfg.can_page_primary();
     if media.has_session {
-        if !media.available_sessions.is_empty() {
-            for entry in &media.available_sessions {
-                pages.push(ExpandedPage::MediaSession(entry.source_id.clone()));
+        if primary_pageable {
+            if !media.available_sessions.is_empty() {
+                for entry in &media.available_sessions {
+                    pages.push(ExpandedPage::MediaSession(entry.source_id.clone()));
+                }
+            } else {
+                pages.push(ExpandedPage::MediaSession(media.app_id.clone()));
             }
-        } else {
-            pages.push(ExpandedPage::MediaSession(media.app_id.clone()));
         }
-    } else if !standalone_widgets || current_target == crate::widgets::ExpandedTarget::Base {
+    } else if primary_pageable
+        && (!standalone_widgets || current_target == crate::widgets::ExpandedTarget::Base)
+    {
         pages.push(ExpandedPage::Idle);
     }
 
@@ -1862,12 +1870,18 @@ impl IslandWindow {
             } else {
                 self.pending_expand_target
             };
+            // "仅翻页 / 不交互" on the primary zone must not open the media / idle
+            // panel on hover; widget targets were already filtered above.
+            let can_expand_here = match hovered_target {
+                crate::widgets::ExpandedTarget::Base => cfg.can_direct_expand_primary(),
+                crate::widgets::ExpandedTarget::Widget(_) => true,
+            };
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
-                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded && can_expand_here {
                     let pill_growing_into_cursor = (self.width_spring.value
                         < self.width_spring.target - 0.5
                         || self.width_spring.velocity > 2.0)
@@ -1882,7 +1896,7 @@ impl IslandWindow {
             } else if !self.expanded {
                 self.pending_expand_target = hovered_target;
             }
-            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded && can_expand_here {
                 if let Some(t0) = self.hover_enter_at {
                     if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
                         self.expanded_target = self.pending_expand_target;
@@ -1952,7 +1966,13 @@ impl IslandWindow {
             | HitTarget::Calendar(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
-                    || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
+                    || (!self.expanded
+                        && cfg.expand_trigger == ExpandTrigger::Click
+                        && (cfg.can_direct_expand_primary()
+                            || matches!(
+                                self.pending_expand_target,
+                                crate::widgets::ExpandedTarget::Widget(_)
+                            )))
                     || self.expanded
             }
             HitTarget::None => false,
@@ -2363,7 +2383,7 @@ impl IslandWindow {
             }
             HitTarget::PillBody => {
                 if !self.expanded {
-                    self.expanded_target = if cfg.island_position.is_side() {
+                    let target = if cfg.island_position.is_side() {
                         crate::widgets::ExpandedTarget::Base
                     } else {
                         self.renderer
@@ -2375,7 +2395,14 @@ impl IslandWindow {
                                 crate::widgets::ExpandedTarget::Widget,
                             )
                     };
-                    self.set_expanded(true);
+                    // "仅翻页 / 不交互" on the primary zone leaves the compact
+                    // island inert outside of directly expandable widget cards.
+                    if target != crate::widgets::ExpandedTarget::Base
+                        || cfg.can_direct_expand_primary()
+                    {
+                        self.expanded_target = target;
+                        self.set_expanded(true);
+                    }
                 } else {
                     self.set_expanded(false);
                 }
@@ -3957,6 +3984,56 @@ mod pager_tests {
         assert_eq!(
             expanded_page_nav(&cfg, &media, false, false, ExpandedTarget::Base),
             (false, true)
+        );
+    }
+
+    #[test]
+    fn primary_expand_mode_controls_base_page_and_paging() {
+        use crate::widgets::{ExpandedTarget, WidgetKind};
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        let idle = MediaSnapshot::default();
+        let both = vec![ExpandedPage::Idle, ExpandedPage::Widget(WidgetKind::Weather)];
+
+        // "可展开" (default): idle / media panel is a normal expanded page.
+        assert_eq!(
+            build_expanded_pages(&cfg, &idle, false, false, ExpandedTarget::Base),
+            both
+        );
+        // "仅翻页": no direct compact expand, but the page stays reachable.
+        cfg.primary_expand_mode = crate::config::WidgetExpandMode::PageOnly;
+        assert!(!cfg.can_direct_expand_primary());
+        assert!(cfg.can_page_primary());
+        assert_eq!(
+            build_expanded_pages(&cfg, &idle, false, false, ExpandedTarget::Base),
+            both
+        );
+        // "不交互": dropped from the pager entirely.
+        cfg.primary_expand_mode = crate::config::WidgetExpandMode::Disabled;
+        assert!(!cfg.can_page_primary());
+        assert_eq!(
+            build_expanded_pages(&cfg, &idle, false, false, ExpandedTarget::Base),
+            vec![ExpandedPage::Widget(WidgetKind::Weather)]
+        );
+        // With no other pages left, the Idle fallback keeps the pager valid.
+        cfg.set_widget_enabled(WidgetKind::Weather, false);
+        assert_eq!(
+            build_expanded_pages(&cfg, &idle, false, false, ExpandedTarget::Base),
+            vec![ExpandedPage::Idle]
+        );
+
+        // Media sessions obey the same rule; the global widget switch does not.
+        let media = mock_media("a.exe", "Track A");
+        cfg.widget_expand_enabled = false;
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![ExpandedPage::Idle]
+        );
+        cfg.primary_expand_mode = crate::config::WidgetExpandMode::PageOnly;
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![ExpandedPage::MediaSession("a.exe".into())]
         );
     }
 

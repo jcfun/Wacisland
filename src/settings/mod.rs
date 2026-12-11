@@ -151,6 +151,7 @@ pub enum DropdownKind {
     BatteryExpandedStyle,
     BatteryExpandMode,
     CalendarExpandMode,
+    PrimaryExpandMode,
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
@@ -243,7 +244,8 @@ impl DropdownKind {
             | Self::WeatherExpandMode
             | Self::ClipboardExpandMode
             | Self::BatteryExpandMode
-            | Self::CalendarExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::CalendarExpandMode
+            | Self::PrimaryExpandMode => &["可展开", "仅翻页", "不交互"],
             Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
             Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
@@ -398,6 +400,10 @@ impl DropdownKind {
             Self::CalendarExpandMode => WidgetExpandMode::ALL
                 .iter()
                 .position(|&m| m == cfg.calendar_expand_mode)
+                .unwrap_or(0),
+            Self::PrimaryExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.primary_expand_mode)
                 .unwrap_or(0),
             Self::CalendarRepeat | Self::CalendarDuration | Self::ResourceGpu => 0,
         }
@@ -728,6 +734,14 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::PrimaryExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.primary_expand_mode != v {
+                        cfg.primary_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
             // Handled by SettingsWindow::on_lbutton_down with dynamic/draft state.
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
@@ -977,6 +991,7 @@ impl ResetField {
             }
             Self::PrimaryZoneEnabled => {
                 cfg.primary_zone_enabled != def.primary_zone_enabled
+                    || cfg.primary_expand_mode != def.primary_expand_mode
                     || cfg.primary_zone_position != def.primary_zone_position
             }
         }
@@ -1134,6 +1149,7 @@ impl ResetField {
             }
             Self::PrimaryZoneEnabled => {
                 cfg.primary_zone_enabled = def.primary_zone_enabled;
+                cfg.primary_expand_mode = def.primary_expand_mode;
             }
         }
         true
@@ -8440,11 +8456,14 @@ impl SettingsWindow {
 
         let card = Rect { x: cx, y: 52.0, w: cw, h: 46.0 };
         draw_card(&self.dc, card, theme);
+        // Same 3-state "可展开 / 仅翻页 / 不交互" dropdown as every other
+        // feature item. Unlike widget cards the primary zone is independent of
+        // the global widget-expand switch, so the dropdown stays visible.
         draw_setting_row_header(
             &self.dc, &mut self.svg, card, IconKind::Lyrics,
             "开启歌词与待机显示",
             "开启后在灵动岛显示歌词、待机与媒体内容",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
         );
         let toggle = Rect {
             x: card.x + card.w - 78.0,
@@ -8452,6 +8471,27 @@ impl SettingsWindow {
             w: 38.0,
             h: 20.0,
         };
+        let dd_exp = Rect {
+            x: toggle.x - 86.0,
+            y: card.y + (card.h - 24.0) * 0.5,
+            w: 78.0,
+            h: 24.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::PrimaryExpandMode),
+            rect: dd_exp,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_exp,
+            cfg.primary_expand_mode.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::PrimaryExpandMode)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::PrimaryExpandMode),
+            theme,
+            &self.fmt_btn,
+        );
         self.zones.push(HitZone { id: ControlId::TogglePrimaryZone, rect: toggle });
         draw_toggle(
             &self.dc, toggle, cfg.primary_zone_enabled,
