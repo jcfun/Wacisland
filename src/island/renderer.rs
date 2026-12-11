@@ -2597,10 +2597,13 @@ impl IslandRenderer {
         };
 
         // Width reserved for the primary zone while widgets flank both sides.
+        // Derived from the cached bitmap width so the split group keeps equal
+        // padding on both island edges (see `widget_split_primary_width`).
+        let strip_dip_w = crate::widgets::widget_strip_dip_width(widget_anim.content_width);
         let primary_zone_w = if placement != crate::widgets::PrimaryZonePlacement::Leftmost
             && widget_anim.ext_width > 0.1
         {
-            (slide_pill.w - widget_anim.ext_width).max(72.0)
+            crate::widgets::widget_split_primary_width(slide_pill.w, strip_dip_w).max(72.0)
         } else {
             0.0
         };
@@ -2627,12 +2630,14 @@ impl IslandRenderer {
         } else {
             slide_pill
         };
-        // Place the primary zone between (or after) the widget segments.
+        // Place the primary zone between (or after) the widget segments. `outer`
+        // is the bitmap's left edge, so this matches `draw_cached_strip_split`.
         if primary_zone_w > 0.0 && morph_t < 0.25 {
+            let outer = crate::widgets::widget_split_outer_pad();
             media_pill.x = if all_left {
-                slide_pill.x + crate::widgets::WIDGET_STRIP_LEADING_GAP + widget_anim.content_width
+                slide_pill.x + outer + strip_dip_w
             } else {
-                slide_pill.x + crate::widgets::WIDGET_STRIP_LEADING_GAP + split_bitmap_x
+                slide_pill.x + outer + split_bitmap_x
             };
             media_pill.w = primary_zone_w;
         }

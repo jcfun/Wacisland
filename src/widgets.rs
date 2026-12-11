@@ -1482,7 +1482,7 @@ pub fn compute_widget_hit_rects_split(
     let origin_x = if standalone_centered {
         pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
     } else {
-        pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width - primary_w
+        widget_split_group_x(pill) + WIDGET_STRIP_BITMAP_PAD
     };
     let mut out = [
         (WidgetKind::Resource, Rect::default()),
@@ -1578,6 +1578,39 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
 const WIDGET_ITEM_GAP: f32 = 4.0;
 pub const WIDGET_STRIP_LEADING_GAP: f32 = 4.0;
 pub const WIDGET_STRIP_RIGHT_PAD: f32 = 9.0;
+/// Transparent padding baked into each side of the cached strip bitmap; widget
+/// content therefore starts at bitmap x = `WIDGET_STRIP_BITMAP_PAD`.
+pub const WIDGET_STRIP_BITMAP_PAD: f32 = 2.0;
+/// Symmetric screen-space padding on both island edges when the primary zone is
+/// inserted into the widget strip. Matches the usual right padding so a widget
+/// placed leftmost never touches the island border.
+pub const WIDGET_STRIP_SIDE_PAD: f32 = WIDGET_STRIP_RIGHT_PAD;
+
+/// Distance from `pill.x` to the strip bitmap's left edge in split mode. The
+/// bitmap's own padding then leaves `WIDGET_STRIP_SIDE_PAD` before content.
+#[inline]
+pub fn widget_split_outer_pad() -> f32 {
+    (WIDGET_STRIP_SIDE_PAD - WIDGET_STRIP_BITMAP_PAD).max(0.0)
+}
+
+/// Width (in DIPs) of the cached strip bitmap for a given content width.
+#[inline]
+pub fn widget_strip_dip_width(content_width: f32) -> f32 {
+    (content_width.ceil() + WIDGET_STRIP_BITMAP_PAD * 2.0).clamp(16.0, 512.0)
+}
+
+/// Screen x of the strip bitmap's left edge in split mode.
+#[inline]
+pub fn widget_split_group_x(pill: Rect) -> f32 {
+    pill.x + widget_split_outer_pad()
+}
+
+/// Width available for the primary (lyric/idle) zone so the whole group keeps
+/// symmetric outer padding on both sides of the island.
+#[inline]
+pub fn widget_split_primary_width(pill_w: f32, dip_w: f32) -> f32 {
+    (pill_w - widget_split_outer_pad() * 2.0 - dip_w).max(0.0)
+}
 /// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
 /// so every single-line widget text sits on the exact same optical baseline as lyrics!
 const SINGLE_LINE_H: f32 = 17.0;
@@ -1815,8 +1848,10 @@ pub fn widget_primary_placement(
     if anim.opacity[i] <= 0.01 || anim.slot_w[i] < 4.0 {
         return PrimaryZonePlacement::Leftmost;
     }
-    // Cut in the gap just before the first right-side widget (+2 bitmap padding).
-    PrimaryZonePlacement::Middle((2.0 + anim.slot_x[i] - WIDGET_ITEM_GAP * 0.5).max(0.0))
+    // Cut in the gap just before the first right-side widget (+ bitmap padding).
+    PrimaryZonePlacement::Middle(
+        (WIDGET_STRIP_BITMAP_PAD + anim.slot_x[i] - WIDGET_ITEM_GAP * 0.5).max(0.0),
+    )
 }
 
 impl Default for WidgetAnimFrame {
@@ -2417,7 +2452,7 @@ impl WidgetRenderer {
         }
 
         let is_dark = cfg.is_dark_effective();
-        let dip_w = (anim.content_width.ceil() + 4.0).clamp(16.0, 512.0);
+        let dip_w = widget_strip_dip_width(anim.content_width);
         let dip_h = pill_h.clamp(18.0, 48.0);
         let key = compute_widget_cache_key(cfg, snap, anim, is_dark, dip_w, dip_h, dpi);
         if self.cache_key == key && self.cache_bmp.is_some() {
@@ -2465,7 +2500,7 @@ impl WidgetRenderer {
                 continue;
             }
             let slot = Rect {
-                x: 2.0 + anim.slot_x[i],
+                x: WIDGET_STRIP_BITMAP_PAD + anim.slot_x[i],
                 y: 0.0,
                 w,
                 h: dip_h,
@@ -6640,9 +6675,11 @@ impl WidgetRenderer {
             return;
         }
         let origin_x = if standalone_centered {
-            pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD) - 2.0
+            pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
+                - WIDGET_STRIP_BITMAP_PAD
         } else {
-            pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width - 2.0
+            pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width
+                - WIDGET_STRIP_BITMAP_PAD
         };
         let top_y = pill.y + (pill.h - dip_h) * 0.5;
         self.blit_strip_slice(dc, bmp, dip_h, 0.0, dip_w, origin_x, top_y, alpha);
@@ -6672,9 +6709,9 @@ impl WidgetRenderer {
             return;
         }
         // Total strip = leading widgets | primary zone | trailing widgets.
-        // Anchor the whole group so the right edge keeps the usual right padding.
-        let group_w = dip_w + primary_w;
-        let group_x = pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - group_w - 2.0;
+        // Anchor from the left edge: `primary_w` is sized so the trailing edge
+        // gets the same padding, keeping a leftmost widget off the island border.
+        let group_x = widget_split_group_x(pill);
         let top_y = pill.y + (pill.h - dip_h) * 0.5;
         let cut = if all_left { dip_w } else { split_x.clamp(0.0, dip_w) };
         // Left widgets: bitmap [0, cut) -> [group_x, group_x + cut)
@@ -7849,6 +7886,62 @@ mod tests {
         assert_eq!(
             widget_primary_placement(&anim, &order, 3),
             PrimaryZonePlacement::Rightmost
+        );
+    }
+
+    #[test]
+    fn split_strip_keeps_symmetric_edge_padding() {
+        let pill = Rect { x: 100.0, y: 10.0, w: 360.0, h: 28.0 };
+        let content_w = 132.0;
+        let dip_w = widget_strip_dip_width(content_w);
+        let outer = widget_split_outer_pad();
+        assert_eq!(outer, WIDGET_STRIP_RIGHT_PAD - WIDGET_STRIP_BITMAP_PAD);
+        let primary_w = widget_split_primary_width(pill.w, dip_w).max(72.0);
+        let group_x = widget_split_group_x(pill);
+
+        // The bitmap must start inside the island, and widget content must keep
+        // the same padding on the left as the usual right padding.
+        assert!(group_x > pill.x);
+        let left_content = group_x + WIDGET_STRIP_BITMAP_PAD - pill.x;
+        let group_right = group_x + dip_w + primary_w;
+        let right_content = pill.x + pill.w - (group_right - WIDGET_STRIP_BITMAP_PAD);
+        assert_eq!(left_content, WIDGET_STRIP_RIGHT_PAD);
+        assert_eq!(right_content, WIDGET_STRIP_RIGHT_PAD);
+        assert!(primary_w > 72.0);
+    }
+
+    #[test]
+    fn split_hit_rects_share_the_group_origin() {
+        let pill = Rect { x: 100.0, y: 10.0, w: 360.0, h: 28.0 };
+        let mut anim = WidgetAnimFrame::default();
+        anim.content_width = 132.0;
+        anim.opacity = [1.0; WidgetKind::COUNT];
+        anim.slot_w = [40.0; WidgetKind::COUNT];
+        anim.slot_x = [0.0, 44.0, 88.0, 132.0, 176.0, 220.0];
+        let dip_w = widget_strip_dip_width(anim.content_width);
+        let primary_w = widget_split_primary_width(pill.w, dip_w).max(72.0);
+
+        // All widgets before the primary zone: hit rects start at the same
+        // bitmap origin the renderer draws from (half-gap expands the zone).
+        let hits = compute_widget_hit_rects_split(anim, pill, false, 0.0, primary_w, true);
+        assert_eq!(
+            hits[WidgetKind::Resource.index()].1.x,
+            widget_split_group_x(pill)
+        );
+        assert!(hits[WidgetKind::Resource.index()].1.x - pill.x
+            >= WIDGET_STRIP_RIGHT_PAD - WIDGET_ITEM_GAP * 0.5);
+
+        // A middle cut shifts only the widgets at/after the cut by primary_w.
+        let cut = WIDGET_STRIP_BITMAP_PAD + anim.slot_x[WidgetKind::Network.index()]
+            - WIDGET_ITEM_GAP * 0.5;
+        let mid = compute_widget_hit_rects_split(anim, pill, false, cut, primary_w, false);
+        assert_eq!(
+            mid[WidgetKind::Resource.index()].1.x,
+            hits[WidgetKind::Resource.index()].1.x
+        );
+        assert_eq!(
+            mid[WidgetKind::Network.index()].1.x - hits[WidgetKind::Network.index()].1.x,
+            primary_w
         );
     }
 

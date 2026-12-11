@@ -3118,14 +3118,16 @@ impl IslandWindow {
         {
             let order: Vec<crate::widgets::WidgetKind> = crate::widgets::visible_widgets(cfg)
                 .into_iter().flatten().collect();
+            // Same origin as `draw_cached_strip_split`: bitmap left edge offset,
+            // plus the bitmap-space cut (or the whole bitmap when widgets are
+            // all on the left). Keeps the lyric/idle block aligned with the zone.
+            let outer = crate::widgets::widget_split_outer_pad();
             match crate::widgets::widget_primary_placement(
                 &widget_anim_frame, &order, cfg.primary_zone_order_clamped(),
             ) {
-                crate::widgets::PrimaryZonePlacement::Middle(s) => {
-                    crate::widgets::WIDGET_STRIP_LEADING_GAP + s
-                }
+                crate::widgets::PrimaryZonePlacement::Middle(s) => outer + s,
                 crate::widgets::PrimaryZonePlacement::Rightmost => {
-                    crate::widgets::WIDGET_STRIP_LEADING_GAP + widget_anim_frame.content_width
+                    outer + crate::widgets::widget_strip_dip_width(widget_anim_frame.content_width)
                 }
                 crate::widgets::PrimaryZonePlacement::Leftmost => 0.0,
             }
