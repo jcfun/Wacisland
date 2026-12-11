@@ -42,6 +42,7 @@ use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
     HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
+    COMPACT_LYRIC_FONT_SIZE, DUAL_LYRIC_PRIMARY_FONT_SIZE, DUAL_LYRIC_SECONDARY_FONT_SIZE,
     LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
     LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
@@ -2763,10 +2764,10 @@ impl IslandWindow {
                 (LyricSlotOwned::Text(text), true) => {
                     let mut lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
                     if dual_active {
-                        lyric_w *= 11.2 / 11.5;
+                        lyric_w *= DUAL_LYRIC_PRIMARY_FONT_SIZE / COMPACT_LYRIC_FONT_SIZE;
                         if let Some(ref sec) = self.lyric_secondary {
-                            let sec_w =
-                                self.renderer.measure_compact_lyric_width(gpu, sec) * (8.6 / 11.5);
+                            let sec_w = self.renderer.measure_compact_lyric_width(gpu, sec)
+                                * (DUAL_LYRIC_SECONDARY_FONT_SIZE / COMPACT_LYRIC_FONT_SIZE);
                             lyric_w = lyric_w.max(sec_w);
                         }
                     }

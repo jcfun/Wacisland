@@ -44,6 +44,12 @@ pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
 pub const DUAL_LYRIC_COMPACT_H: f32 = 36.0;
+/// Font size (DIP) of the single-line / measured lyric text format.
+pub const COMPACT_LYRIC_FONT_SIZE: f32 = 11.5;
+/// Font size (DIP) of the first line in dual-line lyrics mode.
+pub const DUAL_LYRIC_PRIMARY_FONT_SIZE: f32 = 11.2;
+/// Font size (DIP) of the second line in dual-line lyrics mode, only slightly smaller than line 1.
+pub const DUAL_LYRIC_SECONDARY_FONT_SIZE: f32 = 9.6;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
 pub const LYRIC_GAP_RIGHT_VIZ: f32 = 6.0;
 pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
@@ -1116,7 +1122,7 @@ impl IslandRenderer {
         )?;
         let fmt_compact_lyric = gpu.create_text_format(
             font,
-            11.5,
+            COMPACT_LYRIC_FONT_SIZE,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1124,7 +1130,7 @@ impl IslandRenderer {
         )?;
         let fmt_compact_lyric_leading = gpu.create_text_format(
             font,
-            11.5,
+            COMPACT_LYRIC_FONT_SIZE,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1132,7 +1138,7 @@ impl IslandRenderer {
         )?;
         let fmt_dual_lyric_primary = gpu.create_text_format(
             font,
-            11.2,
+            DUAL_LYRIC_PRIMARY_FONT_SIZE,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1140,7 +1146,7 @@ impl IslandRenderer {
         )?;
         let fmt_dual_lyric_secondary = gpu.create_text_format(
             font,
-            8.6,
+            DUAL_LYRIC_SECONDARY_FONT_SIZE,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2094,10 +2100,10 @@ impl IslandRenderer {
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     metrics.widthIncludingTrailingWhitespace.ceil()
                 } else {
-                    (trimmed.chars().count() as f32) * 11.5
+                    (trimmed.chars().count() as f32) * COMPACT_LYRIC_FONT_SIZE
                 }
             } else {
-                (trimmed.chars().count() as f32) * 11.5
+                (trimmed.chars().count() as f32) * COMPACT_LYRIC_FONT_SIZE
             }
         };
         self.cached_lyric_text.clear();
@@ -4585,7 +4591,7 @@ impl IslandRenderer {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 8.6pt Line 2, tight 11.8dp spacing,
+        // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 9.6pt Line 2, tight 11.8dp spacing,
         // optically centered on lane_center_y to match the 26dp album cover and visualizer)
         if lyrics.dual_active {
             let y_line1 = lane_center_y - 5.6;
@@ -4604,7 +4610,11 @@ impl IslandRenderer {
                         );
                     }
                     if let LyricContent::Text(cur_txt) = lyrics.current {
-                        let scale = lerp(8.6 / 11.2, 1.0, s);
+                        let scale = lerp(
+                            DUAL_LYRIC_SECONDARY_FONT_SIZE / DUAL_LYRIC_PRIMARY_FONT_SIZE,
+                            1.0,
+                            s,
+                        );
                         let cur_a = lerp(0.66, 0.97, s) * alpha;
                         self.draw_dual_text_scaled(
                             dc, cur_txt, &self.fmt_dual_lyric_primary, tone, cur_a,
@@ -4878,8 +4888,8 @@ impl IslandRenderer {
         }
         if let Some((u16_s, u16_e, frac)) = karaoke_scan {
             if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
-                // Scale cluster width from 11.5pt to 11.2pt dual-line primary font ratio
-                let font_ratio = 11.2 / 11.5;
+                // Scale cluster width from the measured 11.5pt font to the 11.2pt dual-line primary font
+                let font_ratio = DUAL_LYRIC_PRIMARY_FONT_SIZE / COMPACT_LYRIC_FONT_SIZE;
                 let total_w = self.wave_in_cache.total_width * font_ratio;
                 let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac) * font_ratio;
                 let line_left = center_x - total_w * 0.5;
