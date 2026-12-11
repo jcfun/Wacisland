@@ -430,6 +430,8 @@ pub struct AppConfig {
     pub network_expand_mode: WidgetExpandMode,
     pub network_show_download: bool,
     pub network_show_upload: bool,
+    /// Hide the up/down direction arrows on the island's compact network speeds.
+    pub network_hide_arrows: bool,
     pub network_style: NetworkWidgetStyle,
     pub network_expanded_style: NetworkExpandedStyle,
     pub weather_widget_enabled: bool,
@@ -551,6 +553,7 @@ impl Default for AppConfig {
             network_expand_mode: WidgetExpandMode::Expandable,
             network_show_download: true,
             network_show_upload: true,
+            network_hide_arrows: false,
             network_style: NetworkWidgetStyle::Stacked,
             network_expanded_style: NetworkExpandedStyle::LiveGraph,
             weather_widget_enabled: false,
@@ -1249,6 +1252,16 @@ mod tests {
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
         parsed.set_widget_enabled(WidgetKind::Resource, true);
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+    }
+
+    #[test]
+    fn network_hide_arrows_defaults_off_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.network_hide_arrows);
+        cfg.network_hide_arrows = true;
+        let json = serde_json::to_string(&cfg).expect("serialize network_hide_arrows");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize network_hide_arrows");
+        assert!(parsed.network_hide_arrows);
     }
 
     #[test]

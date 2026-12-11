@@ -1603,30 +1603,19 @@ pub fn measure_widget_width(
                 return 0.0;
             }
             let single_rate = has_dl ^ has_ul;
-            match cfg.network_style {
+            let base: f32 = match cfg.network_style {
                 NetworkWidgetStyle::Stacked => {
-                    if single_rate {
-                        48.0
-                    } else {
-                        43.0
-                    }
+                    if single_rate { 48.0 } else { 43.0 }
                 }
                 NetworkWidgetStyle::Inline => {
-                    if single_rate {
-                        48.0
-                    } else {
-                        102.0
-                    }
+                    if single_rate { 48.0 } else { 102.0 }
                 }
                 NetworkWidgetStyle::Meter => {
-                    if single_rate {
-                        59.0
-                    } else {
-                        54.0
-                    }
+                    if single_rate { 59.0 } else { 54.0 }
                 }
                 NetworkWidgetStyle::Minimal => 48.0,
-            }
+            };
+            if cfg.network_hide_arrows { (base - 8.0).max(24.0_f32) } else { base }
         }
         WidgetKind::Weather => {
             if !cfg.weather_widget_enabled {
@@ -7067,18 +7056,22 @@ impl WidgetRenderer {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy - dual_dy, rem_w, true, snap.tx_bps, ul_col,
                         text_col, false,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy + dual_dy, rem_w, false, snap.rx_bps, dl_col,
                         text_col, false,
+                        !cfg.network_hide_arrows,
                     );
                 } else if has_dl {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, false, snap.rx_bps, dl_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 } else {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, true, snap.tx_bps, ul_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 }
             }
@@ -7088,6 +7081,7 @@ impl WidgetRenderer {
                     let half = (rem_w - gap) * 0.5;
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, half, false, snap.rx_bps, dl_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_speed_line(
                         gpu,
@@ -7101,14 +7095,17 @@ impl WidgetRenderer {
                         ul_col,
                         text_col,
                         true,
+                        !cfg.network_hide_arrows,
                     );
                 } else if has_dl {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, false, snap.rx_bps, dl_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 } else {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, true, snap.tx_bps, ul_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 }
             }
@@ -7121,10 +7118,12 @@ impl WidgetRenderer {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy - dual_dy, text_w, true, snap.tx_bps, ul_col,
                         text_col, false,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy + dual_dy, text_w, false, snap.rx_bps, dl_col,
                         text_col, false,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_micro_meter_bar(
                         dc,
@@ -7149,6 +7148,7 @@ impl WidgetRenderer {
                 } else if has_dl {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, text_w, false, snap.rx_bps, dl_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_micro_meter_bar(
                         dc,
@@ -7163,6 +7163,7 @@ impl WidgetRenderer {
                 } else {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, text_w, true, snap.tx_bps, ul_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                     self.draw_micro_meter_bar(
                         dc,
@@ -7181,10 +7182,12 @@ impl WidgetRenderer {
                 if show_up {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, true, snap.tx_bps, ul_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 } else {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, false, snap.rx_bps, dl_col, text_col, true,
+                        !cfg.network_hide_arrows,
                     );
                 }
             }
@@ -7256,6 +7259,7 @@ impl WidgetRenderer {
         arrow_col: D2D1_COLOR_F,
         text_col: D2D1_COLOR_F,
         single_line: bool,
+        show_arrow: bool,
     ) {
         let half_len = if single_line { 3.8 } else { 3.1 };
         let wing_x = if single_line { 2.5 } else { 2.1 };
@@ -7269,37 +7273,39 @@ impl WidgetRenderer {
         } else {
             tip_y - wing_back
         };
-        unsafe {
-            brush.SetColor(&arrow_col);
-            dc.DrawLine(
-                D2D_POINT_2F { x: ax, y: tail_y },
-                D2D_POINT_2F { x: ax, y: tip_y },
-                brush,
-                stroke_w,
-                None,
-            );
-            dc.DrawLine(
-                D2D_POINT_2F {
-                    x: ax - wing_x,
-                    y: wing_y,
-                },
-                D2D_POINT_2F { x: ax, y: tip_y },
-                brush,
-                stroke_w,
-                None,
-            );
-            dc.DrawLine(
-                D2D_POINT_2F {
-                    x: ax + wing_x,
-                    y: wing_y,
-                },
-                D2D_POINT_2F { x: ax, y: tip_y },
-                brush,
-                stroke_w,
-                None,
-            );
+        if show_arrow {
+            unsafe {
+                brush.SetColor(&arrow_col);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: ax, y: tail_y },
+                    D2D_POINT_2F { x: ax, y: tip_y },
+                    brush,
+                    stroke_w,
+                    None,
+                );
+                dc.DrawLine(
+                    D2D_POINT_2F {
+                        x: ax - wing_x,
+                        y: wing_y,
+                    },
+                    D2D_POINT_2F { x: ax, y: tip_y },
+                    brush,
+                    stroke_w,
+                    None,
+                );
+                dc.DrawLine(
+                    D2D_POINT_2F {
+                        x: ax + wing_x,
+                        y: wing_y,
+                    },
+                    D2D_POINT_2F { x: ax, y: tip_y },
+                    brush,
+                    stroke_w,
+                    None,
+                );
+            }
         }
-        let text_x = ax + wing_x + 2.2;
+        let text_x = if show_arrow { ax + wing_x + 2.2 } else { x };
         let (line_y, line_h) = if single_line {
             (single_line_y(cy), SINGLE_LINE_H)
         } else {
@@ -7529,6 +7535,7 @@ fn compute_widget_cache_key(
     mix(&mut h, cfg.network_widget_enabled as u64);
     mix(&mut h, cfg.network_show_download as u64);
     mix(&mut h, cfg.network_show_upload as u64);
+    mix(&mut h, cfg.network_hide_arrows as u64);
     mix(&mut h, cfg.network_style as u64);
 
     if cfg.resource_widget_enabled {

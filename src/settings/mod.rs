@@ -784,6 +784,7 @@ pub enum ResetField {
     NetworkWidgetEnabled,
     NetworkShowDownload,
     NetworkShowUpload,
+    NetworkHideArrows,
     NetworkStyle,
     NetworkExpandedStyle,
     WeatherWidgetEnabled,
@@ -916,6 +917,7 @@ impl ResetField {
             }
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
+            Self::NetworkHideArrows => cfg.network_hide_arrows != def.network_hide_arrows,
             Self::NetworkStyle => cfg.network_style != def.network_style,
             Self::NetworkExpandedStyle => cfg.network_expanded_style != def.network_expanded_style,
             Self::WeatherWidgetEnabled => {
@@ -1069,6 +1071,7 @@ impl ResetField {
             }
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
+            Self::NetworkHideArrows => cfg.network_hide_arrows = def.network_hide_arrows,
             Self::NetworkStyle => cfg.network_style = def.network_style,
             Self::NetworkExpandedStyle => cfg.network_expanded_style = def.network_expanded_style,
             Self::WeatherWidgetEnabled => {
@@ -1174,6 +1177,7 @@ pub enum ControlId {
     ToggleNetworkWidget,
     ToggleNetworkDownload,
     ToggleNetworkUpload,
+    ToggleNetworkHideArrows,
     SelectNetworkStyle(NetworkWidgetStyle),
     ToggleWeatherWidget,
     ToggleClipboardWidget,
@@ -1675,6 +1679,7 @@ impl SettingsWindow {
                     | ControlId::ToggleNetworkWidget
                     | ControlId::ToggleNetworkDownload
                     | ControlId::ToggleNetworkUpload
+                    | ControlId::ToggleNetworkHideArrows
                     | ControlId::SelectNetworkStyle(_)
                     | ControlId::ToggleWeatherWidget
                     | ControlId::ToggleClipboardWidget
@@ -2296,6 +2301,14 @@ impl SettingsWindow {
             ControlId::ToggleNetworkUpload => {
                 cfg.network_show_upload = !cfg.network_show_upload;
 
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkHideArrows => {
+                cfg.network_hide_arrows = !cfg.network_hide_arrows;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Network arrows hidden -> {}", cfg.network_hide_arrows),
+                );
                 SettingsAction::ConfigChanged
             }
             ControlId::SelectNetworkStyle(style) => {
@@ -5931,10 +5944,49 @@ impl SettingsWindow {
             }
         }
 
+        // Hide direction arrows on the island's compact speed readouts.
+        let arrows_card = Rect {
+            x: cx,
+            y: style_card.y + style_card.h + 12.0,
+            w: cw,
+            h: 46.0,
+        };
+        draw_card(&self.dc, arrows_card, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            arrows_card,
+            IconKind::Eye,
+            "隐藏指示箭头",
+            "隐藏灵动岛上上传/下载速度前的方向箭头，仅显示数值",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let tg_arrows = Rect {
+            x: arrows_card.x + arrows_card.w - 78.0,
+            y: arrows_card.y + (arrows_card.h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::ToggleNetworkHideArrows,
+            rect: tg_arrows,
+        });
+        draw_toggle(
+            &self.dc,
+            tg_arrows,
+            cfg.network_hide_arrows,
+            self.hovered == Some(ControlId::ToggleNetworkHideArrows),
+            theme,
+        );
+        self.push_reset_btn(arrows_card, ResetField::NetworkHideArrows, cfg, theme);
+
         // Expanded card layout dropdown
         let exp_card = Rect {
             x: cx,
-            y: style_card.y + style_card.h + 12.0,
+            y: arrows_card.y + arrows_card.h + 12.0,
             w: cw,
             h: 46.0,
         };

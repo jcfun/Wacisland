@@ -286,6 +286,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::WidgetNetwork, "灵动岛显示样式", ""),
     (
         SettingsTab::WidgetNetwork,
+        "隐藏指示箭头",
+        "隐藏灵动岛网络速度前方的上传与下载方向箭头",
+    ),
+    (
+        SettingsTab::WidgetNetwork,
         "展开态卡片布局",
         "悬停或点击网络区域时展开的流量与吞吐卡片样式",
     ),
