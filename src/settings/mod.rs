@@ -777,6 +777,8 @@ pub enum ResetField {
     CollapseTrigger,
     MousePassthrough,
     PassthroughHotkey,
+    Hidden,
+    HideHotkey,
     WidgetExpandEnabled,
     TargetMonitor,
     IslandPosition,
@@ -901,6 +903,8 @@ impl ResetField {
             }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey != def.passthrough_hotkey,
+            Self::Hidden => cfg.hidden != def.hidden,
+            Self::HideHotkey => cfg.hide_hotkey != def.hide_hotkey,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled != def.widget_expand_enabled,
             Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
@@ -1061,6 +1065,8 @@ impl ResetField {
             }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey = def.passthrough_hotkey,
+            Self::Hidden => cfg.hidden = def.hidden,
+            Self::HideHotkey => cfg.hide_hotkey = def.hide_hotkey,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled = def.widget_expand_enabled,
             Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
@@ -1134,6 +1140,13 @@ impl ResetField {
     }
 }
 
+/// Which global hotkey the settings window is currently recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyCapture {
+    Passthrough,
+    Hide,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeatherInputField {
     CityQuery,
@@ -1188,6 +1201,8 @@ pub enum ControlId {
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
     BtnPassthroughHotkey,
+    ToggleHidden,
+    BtnHideHotkey,
     ToggleWidgetExpand,
     ToggleResourceWidget,
     ToggleResourceCpu,
@@ -1352,7 +1367,7 @@ pub struct SettingsWindow {
     input_anchor: usize,
     dragging_input: Option<(WeatherInputField, Rect)>,
     last_input_click: Option<(WeatherInputField, Instant)>,
-    capturing_passthrough_hotkey: bool,
+    capturing_hotkey: Option<HotkeyCapture>,
     city_query_buf: String,
     city_candidates: Vec<WeatherCityCandidate>,
     city_search_pending: bool,
@@ -1516,7 +1531,7 @@ impl SettingsWindow {
                 input_anchor: 0,
                 dragging_input: None,
                 last_input_click: None,
-                capturing_passthrough_hotkey: false,
+                capturing_hotkey: None,
                 city_query_buf: cfg.weather_city_name.clone(),
                 city_candidates: Vec::new(),
                 city_search_pending: false,
@@ -1705,6 +1720,7 @@ impl SettingsWindow {
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
                     | ControlId::ToggleMousePassthrough
+                    | ControlId::ToggleHidden
                     | ControlId::ToggleWidgetExpand
                     | ControlId::ToggleResourceWidget
                     | ControlId::ToggleResourceCpu
@@ -1864,8 +1880,11 @@ impl SettingsWindow {
             return SettingsAction::None;
         };
 
-        if hit != ControlId::BtnPassthroughHotkey {
-            self.capturing_passthrough_hotkey = false;
+        if !matches!(
+            hit,
+            ControlId::BtnPassthroughHotkey | ControlId::BtnHideHotkey
+        ) {
+            self.capturing_hotkey = None;
         }
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
             self.search_focused = false;
@@ -2304,7 +2323,18 @@ impl SettingsWindow {
             }
             ControlId::BtnPassthroughHotkey => {
                 // Record the next non-modifier key press as the global toggle combo.
-                self.capturing_passthrough_hotkey = true;
+                self.capturing_hotkey = Some(HotkeyCapture::Passthrough);
+                self.search_focused = false;
+                self.focused_input = None;
+                SettingsAction::None
+            }
+            ControlId::ToggleHidden => {
+                cfg.hidden = !cfg.hidden;
+                logger::info("SETTINGS", &format!("Hidden -> {}", cfg.hidden));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnHideHotkey => {
+                self.capturing_hotkey = Some(HotkeyCapture::Hide);
                 self.search_focused = false;
                 self.focused_input = None;
                 SettingsAction::None
@@ -4708,7 +4738,7 @@ impl SettingsWindow {
         let side = cfg.island_position.is_side();
         let width_row = if side { 1.0 } else { 2.0 };
         let card_mon_h = row_h;
-        let card1_h = row_h * 5.0;
+        let card1_h = row_h * 7.0;
         let card2_h = row_h * (width_row + 3.0);
 
         let view_top = 62.0;
@@ -4815,7 +4845,7 @@ impl SettingsWindow {
         self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
         let r_hk = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
-        let hotkey_label = if self.capturing_passthrough_hotkey {
+        let hotkey_label = if self.capturing_hotkey == Some(HotkeyCapture::Passthrough) {
             "请按下按键…".to_string()
         } else if cfg.passthrough_hotkey == 0 {
             "点击设置".to_string()
@@ -4838,7 +4868,7 @@ impl SettingsWindow {
         draw_action_button(
             &self.dc, &mut self.svg, hk_btn, IconKind::Keyboard,
             &hotkey_label,
-            self.capturing_passthrough_hotkey,
+            self.capturing_hotkey == Some(HotkeyCapture::Passthrough),
             self.hovered == Some(ControlId::BtnPassthroughHotkey),
             theme, &self.fmt_btn,
         );
@@ -4846,7 +4876,65 @@ impl SettingsWindow {
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
-        let r_we = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
+        // Same switch as the "暂时隐藏灵动岛" entry in the tray menu.
+        let r_hide = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r_hide, IconKind::Eye,
+            "暂时隐藏灵动岛",
+            "隐藏灵动岛显示，可通过托盘菜单或快捷键恢复",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let tg_hide = Rect {
+            x: r_hide.x + r_hide.w - 78.0,
+            y: r_hide.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleHidden, tg_hide);
+        draw_toggle(
+            &self.dc,
+            tg_hide,
+            cfg.hidden,
+            self.hovered == Some(ControlId::ToggleHidden),
+            theme,
+        );
+        self.push_reset_btn_clipped(r_hide, ResetField::Hidden, cfg, theme, view_top);
+
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
+
+        let r_hide_hk = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let hide_hotkey_label = if self.capturing_hotkey == Some(HotkeyCapture::Hide) {
+            "请按下按键…".to_string()
+        } else if cfg.hide_hotkey == 0 {
+            "点击设置".to_string()
+        } else {
+            crate::config::format_hotkey(cfg.hide_hotkey)
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r_hide_hk, IconKind::Keyboard,
+            "隐藏快捷键",
+            "录制组合键后，按下即可暂时隐藏或恢复灵动岛",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 170.0,
+        );
+        let hide_hk_btn = Rect {
+            x: r_hide_hk.x + r_hide_hk.w - 172.0,
+            y: r_hide_hk.y + (row_h - 28.0) * 0.5,
+            w: 132.0,
+            h: 28.0,
+        };
+        push_zone_clipped(&mut self.zones, ControlId::BtnHideHotkey, hide_hk_btn);
+        draw_action_button(
+            &self.dc, &mut self.svg, hide_hk_btn, IconKind::Keyboard,
+            &hide_hotkey_label,
+            self.capturing_hotkey == Some(HotkeyCapture::Hide),
+            self.hovered == Some(ControlId::BtnHideHotkey),
+            theme, &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(r_hide_hk, ResetField::HideHotkey, cfg, theme, view_top);
+
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
+
+        let r_we = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
@@ -4869,9 +4957,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 5.0, card1.w - 24.0, theme);
 
-        let r1 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let r1 = Rect { x: card1.x, y: card1.y + row_h * 5.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Expand,
             "展开方式",
@@ -4898,9 +4986,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 6.0, card1.w - 24.0, theme);
 
-        let r2 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h * 6.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Collapse,
             "收缩方式",
@@ -6146,12 +6234,12 @@ impl SettingsWindow {
         shift: bool,
         cfg: &mut AppConfig,
     ) -> (bool, bool) {
-        if self.capturing_passthrough_hotkey {
+        if let Some(capture) = self.capturing_hotkey {
             use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
             self.last_activity_at = Instant::now();
             let down = |key: i32| unsafe { (GetKeyState(key) as u16 & 0x8000) != 0 };
             if vk == 0x1B {
-                self.capturing_passthrough_hotkey = false;
+                self.capturing_hotkey = None;
                 return (true, false);
             }
             // Modifier-only presses keep the recorder open until the real key arrives.
@@ -6166,13 +6254,23 @@ impl SettingsWindow {
             // A bare global key would hijack normal typing, so require a modifier.
             if modifiers == 0 { return (false, false); }
             let encoded = crate::config::encode_hotkey(modifiers, vk);
-            cfg.passthrough_hotkey = encoded;
-            cfg.sanitize();
+            let (name, applied) = match capture {
+                HotkeyCapture::Passthrough => {
+                    cfg.passthrough_hotkey = encoded;
+                    cfg.sanitize();
+                    ("Passthrough", cfg.passthrough_hotkey)
+                }
+                HotkeyCapture::Hide => {
+                    cfg.hide_hotkey = encoded;
+                    cfg.sanitize();
+                    ("Hide island", cfg.hide_hotkey)
+                }
+            };
             cfg.save();
-            self.capturing_passthrough_hotkey = false;
+            self.capturing_hotkey = None;
             logger::info(
                 "SETTINGS",
-                &format!("Passthrough hotkey -> {}", crate::config::format_hotkey(encoded)),
+                &format!("{name} hotkey -> {}", crate::config::format_hotkey(applied)),
             );
             return (true, true);
         }

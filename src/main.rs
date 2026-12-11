@@ -298,38 +298,54 @@ fn main() {
 }
 
 const HOTKEY_TOGGLE_PASSTHROUGH: i32 = 1;
+const HOTKEY_TOGGLE_HIDE: i32 = 2;
 
-/// Re-register the global passthrough hotkey on the island message window.
-/// Unregistering first guarantees a changed combo never leaves a stale binding behind.
-fn sync_passthrough_hotkey(hwnd: HWND, cfg: &AppConfig) {
+/// Registers one encoded global hotkey on the island message window.
+fn register_global_hotkey(hwnd: HWND, id: i32, encoded: u32, name: &str) {
+    if encoded == 0 {
+        return;
+    }
     unsafe {
-        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
-        let encoded = cfg.passthrough_hotkey;
-        if encoded == 0 {
-            return;
-        }
         let modifiers = windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
             crate::config::hotkey_modifiers(encoded),
         );
         let vk = crate::config::hotkey_vk(encoded);
-        match RegisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH, modifiers, vk) {
+        match RegisterHotKey(hwnd, id, modifiers, vk) {
             Ok(()) => logger::info(
                 "HOTKEY",
                 &format!(
-                    "Passthrough hotkey registered: {}",
+                    "{} hotkey registered: {}",
+                    name,
                     crate::config::format_hotkey(encoded)
                 ),
             ),
             Err(err) => logger::warn(
                 "HOTKEY",
                 &format!(
-                    "Could not register passthrough hotkey {} (possibly in use): {}",
+                    "Could not register {} hotkey {} (possibly in use): {}",
+                    name,
                     crate::config::format_hotkey(encoded),
                     err
                 ),
             ),
         }
     }
+}
+
+/// Re-register both global hotkeys on the island message window.
+/// Unregistering first guarantees a changed combo never leaves a stale binding behind.
+fn sync_global_hotkeys(hwnd: HWND, cfg: &AppConfig) {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_HIDE);
+    }
+    register_global_hotkey(
+        hwnd,
+        HOTKEY_TOGGLE_PASSTHROUGH,
+        cfg.passthrough_hotkey,
+        "Passthrough",
+    );
+    register_global_hotkey(hwnd, HOTKEY_TOGGLE_HIDE, cfg.hide_hotkey, "Hide island");
 }
 
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
@@ -410,7 +426,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
         state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd)
     });
-    sync_passthrough_hotkey(state.island.hwnd, &state.cfg);
+    sync_global_hotkeys(state.island.hwnd, &state.cfg);
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
@@ -650,6 +666,8 @@ fn recover_gpu_pipeline(app: &mut AppState) {
                     app._zorder_guard.update_target(new_island.hwnd);
                     app.gpu = new_gpu;
                     app.island = new_island;
+                    // The island message window was recreated, so re-bind both hotkeys.
+                    sync_global_hotkeys(app.island.hwnd, &app.cfg);
                     let snap = app.smtc.snapshot();
                     render_island(
                         &mut app.island,
@@ -1112,13 +1130,22 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_HOTKEY => {
-                if wparam.0 as u32 == HOTKEY_TOGGLE_PASSTHROUGH as u32 {
+                let id = wparam.0 as u32;
+                let change = if id == HOTKEY_TOGGLE_PASSTHROUGH as u32 {
                     app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
+                    format!(
+                        "Mouse passthrough -> {} via hotkey",
+                        app.cfg.mouse_passthrough
+                    )
+                } else if id == HOTKEY_TOGGLE_HIDE as u32 {
+                    app.cfg.hidden = !app.cfg.hidden;
+                    format!("Hidden -> {} via hotkey", app.cfg.hidden)
+                } else {
+                    String::new()
+                };
+                if !change.is_empty() {
                     app.cfg.save();
-                    logger::info(
-                        "HOTKEY",
-                        &format!("Mouse passthrough -> {} via hotkey", app.cfg.mouse_passthrough),
-                    );
+                    logger::info("HOTKEY", &change);
                     let snap = app.smtc.snapshot();
                     app.lyrics.sync_media(&snap, &app.cfg);
                     app.active_lyric = app.lyrics.current_track();
@@ -1212,6 +1239,7 @@ unsafe extern "system" fn island_wndproc(
             WM_CLOSE => {
                 unsafe {
                     let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
+                    let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_HIDE);
                 }
                 PostQuitMessage(0);
                 handled = true;
@@ -1409,7 +1437,7 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     SettingsAction::ConfigChanged => {
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
-                        sync_passthrough_hotkey(app.island.hwnd, &app.cfg);
+                        sync_global_hotkeys(app.island.hwnd, &app.cfg);
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
@@ -1538,7 +1566,7 @@ unsafe extern "system" fn settings_wndproc(
                 let (ui_changed, cfg_changed) =
                     sw.on_keydown(wparam.0 as u32, ctrl, shift, &mut app.cfg);
                 if cfg_changed {
-                    sync_passthrough_hotkey(app.island.hwnd, &app.cfg);
+                    sync_global_hotkeys(app.island.hwnd, &app.cfg);
                     let snap = app.smtc.snapshot();
                     app.island.mark_dirty();
                     render_island(

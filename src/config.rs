@@ -53,19 +53,29 @@ pub fn hotkey_vk(encoded: u32) -> u32 {
     encoded & 0xFF
 }
 
-/// Default toggle: Ctrl+Alt+P (uncommon enough to avoid most app shortcuts).
+/// Default mouse-passthrough toggle: Alt+U.
 pub fn default_passthrough_hotkey() -> u32 {
+    encode_hotkey(HOTKEY_MOD_ALT, 0x55)
+}
+
+/// Default "temporarily hide the island" toggle: Alt+I.
+pub fn default_hide_hotkey() -> u32 {
+    encode_hotkey(HOTKEY_MOD_ALT, 0x49)
+}
+
+/// Legacy passthrough default (Ctrl+Alt+P), migrated to Alt+U on load.
+pub fn legacy_passthrough_hotkey() -> u32 {
     encode_hotkey(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x50)
 }
 
-fn sanitize_hotkey(encoded: u32) -> u32 {
+fn sanitize_hotkey(encoded: u32, fallback: u32) -> u32 {
     let modifiers = hotkey_modifiers(encoded) & 0x0F;
     let vk = hotkey_vk(encoded);
     let valid_vk = (0x30..=0x39).contains(&vk)
         || (0x41..=0x5A).contains(&vk)
         || (0x70..=0x7B).contains(&vk);
     if modifiers == 0 || !valid_vk {
-        default_passthrough_hotkey()
+        fallback
     } else {
         encode_hotkey(modifiers, vk)
     }
@@ -370,6 +380,8 @@ pub struct AppConfig {
     pub mouse_passthrough: bool,
     /// Encoded global hotkey that toggles mouse passthrough (0 = disabled).
     pub passthrough_hotkey: u32,
+    /// Encoded global hotkey that toggles "temporarily hide the island" (0 = disabled).
+    pub hide_hotkey: u32,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -520,6 +532,7 @@ impl Default for AppConfig {
             collapse_delay_ms: 300,
             mouse_passthrough: false,
             passthrough_hotkey: default_passthrough_hotkey(),
+            hide_hotkey: default_hide_hotkey(),
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -682,6 +695,10 @@ impl AppConfig {
             let clean = text.trim_start_matches('\u{FEFF}');
             match serde_json::from_str::<Self>(clean) {
                 Ok(mut cfg) => {
+                    // Old configs still carrying the previous passthrough default move to Alt+U.
+                    if cfg.passthrough_hotkey == legacy_passthrough_hotkey() {
+                        cfg.passthrough_hotkey = default_passthrough_hotkey();
+                    }
                     cfg.sanitize();
                     logger::info(
                         "CONFIG",
@@ -725,7 +742,15 @@ impl AppConfig {
 
     pub fn sanitize(&mut self) {
         // A stored/garbage hotkey must never register a bare key or an unsupported key.
-        self.passthrough_hotkey = sanitize_hotkey(self.passthrough_hotkey);
+        self.passthrough_hotkey = sanitize_hotkey(
+            self.passthrough_hotkey,
+            default_passthrough_hotkey(),
+        );
+        self.hide_hotkey = sanitize_hotkey(self.hide_hotkey, default_hide_hotkey());
+        // RegisterHotKey cannot bind the same combo twice; keep both toggles usable.
+        if self.hide_hotkey == self.passthrough_hotkey {
+            self.hide_hotkey = default_hide_hotkey();
+        }
 
         // Keep the custom font inside the fixed island height envelope.
         self.ui_font_family = self.ui_font_family.trim().to_string();
@@ -1186,17 +1211,21 @@ mod tests {
     fn passthrough_hotkey_defaults_encodes_and_sanitizes() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
-        assert_eq!(hotkey_modifiers(cfg.passthrough_hotkey), HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT);
-        assert_eq!(hotkey_vk(cfg.passthrough_hotkey), 0x50);
-        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Ctrl + Alt + P");
+        assert_eq!(hotkey_modifiers(cfg.passthrough_hotkey), HOTKEY_MOD_ALT);
+        assert_eq!(hotkey_vk(cfg.passthrough_hotkey), 0x55);
+        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Alt + U");
+        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
+        assert_eq!(format_hotkey(cfg.hide_hotkey), "Alt + I");
         assert_eq!(format_hotkey(encode_hotkey(HOTKEY_MOD_SHIFT, 0x70)), "Shift + F1");
 
         let mut cfg = AppConfig::default();
         cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B);
+        cfg.hide_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x49);
         cfg.sanitize();
         let json = serde_json::to_string(&cfg).expect("serialize passthrough_hotkey");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize passthrough_hotkey");
         assert_eq!(parsed.passthrough_hotkey, encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B));
+        assert_eq!(parsed.hide_hotkey, encode_hotkey(HOTKEY_MOD_CONTROL, 0x49));
 
         // Bare keys and unknown virtual keys are rejected instead of hijacking the keyboard.
         cfg.passthrough_hotkey = encode_hotkey(0, 0x50);
@@ -1205,6 +1234,30 @@ mod tests {
         cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_ALT, 0x01);
         cfg.sanitize();
         assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
+    }
+
+    #[test]
+    fn hide_hotkey_avoids_duplicate_binding_and_keeps_custom_combo() {
+        let mut cfg = AppConfig::default();
+        // Legacy default differs from the new one; only load() migrates stored configs.
+        assert_ne!(legacy_passthrough_hotkey(), default_passthrough_hotkey());
+        cfg.passthrough_hotkey = legacy_passthrough_hotkey();
+        cfg.sanitize();
+        assert_eq!(cfg.passthrough_hotkey, legacy_passthrough_hotkey());
+        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
+
+        // RegisterHotKey cannot bind the same combo twice.
+        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x4A);
+        cfg.hide_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x4A);
+        cfg.sanitize();
+        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
+
+        cfg.hide_hotkey = encode_hotkey(0, 0x49);
+        cfg.sanitize();
+        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
+        let json = serde_json::to_string(&cfg).expect("serialize hide_hotkey");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize hide_hotkey");
+        assert_eq!(parsed.hide_hotkey, default_hide_hotkey());
     }
 
     #[test]
