@@ -48,11 +48,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN,
     WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
@@ -542,12 +543,30 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     } else if flush_us < 250 {
                         fast_flush_streak = fast_flush_streak.saturating_add(1);
                         if fast_flush_streak >= 4 {
-                            let _ = MsgWaitForMultipleObjectsEx(
-                                None,
-                                16,
-                                QS_ALLINPUT,
-                                MWMO_INPUTAVAILABLE,
-                            );
+                            // Never drop to 60Hz (16ms) on VRR/high-refresh displays!
+                            // Pace strictly to the monitor's native refresh interval (`target_frame_us`).
+                            let rem_us = target_frame_us.saturating_sub(elapsed_us) as i64;
+                            if rem_us > 250 {
+                                if let Some(timer) = high_res_timer {
+                                    let due = -(rem_us * 10);
+                                    if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                                        let _ = MsgWaitForMultipleObjectsEx(
+                                            Some(&[timer]),
+                                            16,
+                                            QS_ALLINPUT,
+                                            MWMO_INPUTAVAILABLE,
+                                        );
+                                    }
+                                } else {
+                                    let wait_ms = ((rem_us / 1000) as u32).clamp(1, 16);
+                                    let _ = MsgWaitForMultipleObjectsEx(
+                                        None,
+                                        wait_ms,
+                                        QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE,
+                                    );
+                                }
+                            }
                         }
                     } else {
                         fast_flush_streak = 0;
@@ -773,6 +792,7 @@ unsafe extern "system" fn island_wndproc(
     }
 
     let mut handled = false;
+    let mut custom_result: Option<LRESULT> = None;
     let mut pending_menu: Option<Option<(i32, i32)>> = None;
 
     APP.with(|cell| {
@@ -985,6 +1005,19 @@ unsafe extern "system" fn island_wndproc(
                     app.active_lyric.as_deref(),
                 );
                 app.schedule_memory_trim(3);
+                handled = true;
+            }
+            WM_NCHITTEST => {
+                // Keep any outer visual-only effects (e.g. Toast cosmic comet border)
+                // strictly outside the interactive hit region of the island.
+                let inside = app
+                    .island
+                    .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
+                custom_result = Some(LRESULT(if inside {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                }));
                 handled = true;
             }
             WM_MOUSEMOVE => {
@@ -1214,7 +1247,9 @@ unsafe extern "system" fn island_wndproc(
         });
     }
 
-    if handled {
+    if let Some(res) = custom_result {
+        res
+    } else if handled {
         LRESULT(0)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1495,7 +1530,13 @@ unsafe extern "system" fn settings_wndproc(
                 ) as u16
                     & 0x8000)
                     != 0;
-                let (ui_changed, cfg_changed) = sw.on_keydown(wparam.0 as u32, ctrl, &mut app.cfg);
+                let shift = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0;
+                let (ui_changed, cfg_changed) =
+                    sw.on_keydown(wparam.0 as u32, ctrl, shift, &mut app.cfg);
                 if cfg_changed {
                     sync_passthrough_hotkey(app.island.hwnd, &app.cfg);
                     let snap = app.smtc.snapshot();

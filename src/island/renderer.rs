@@ -5,15 +5,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry, ID2D1RadialGradientBrush,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_CLUSTER_METRICS, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -39,7 +39,7 @@ use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 use super::side::{Side, SideShape, MINI_MEDIA_H, MINI_SIZE};
 use super::COMPACT_PILL_H;
 
-pub const MIN_CANVAS_W_DIP: f32 = 680.0;
+pub const MIN_CANVAS_W_DIP: f32 = 760.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
@@ -2569,7 +2569,15 @@ impl IslandRenderer {
         } else {
             HitTarget::None
         };
-        let combined_blur_pulse = track_blur_pulse.max(page_blur_pulse);
+        // Isolate media track-change blur strictly to the media view so switching songs
+        // in the background never blurs other expanded widgets, Toasts, or Banners.
+        let media_track_blur =
+            if expanded_widget.is_some() || toast.is_some() || power_banner.is_some() {
+                0.0
+            } else {
+                track_blur_pulse
+            };
+        let combined_blur_pulse = media_track_blur.max(page_blur_pulse);
         let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
         let metadata = media.artist_or_album();
         let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
@@ -3318,7 +3326,10 @@ impl IslandRenderer {
                 fill,
                 clip.is_some() || compositor_clips_pill,
                 liquid_glass_prepass,
-                media.has_session,
+                media.has_session
+                    && !suppress_base_for_widget
+                    && toast.is_none()
+                    && power_banner.is_none(),
                 side_header.as_ref().map(|header| D2D_POINT_2F {
                     x: header.art.x + header.art.w * 0.5,
                     y: header.art.y + header.art.h * 0.5,

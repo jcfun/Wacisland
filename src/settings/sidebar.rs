@@ -109,25 +109,25 @@ mod tests {
         assert_eq!(
             s.order,
             [
-                FeatureItem::Widget(K::Network),
-                FeatureItem::Widget(K::Weather),
-                FeatureItem::Widget(K::Clipboard),
-                FeatureItem::Widget(K::Battery),
                 FeatureItem::Widget(K::Calendar),
+                FeatureItem::Widget(K::Weather),
+                FeatureItem::Widget(K::Network),
+                FeatureItem::Widget(K::Battery),
+                FeatureItem::Widget(K::Clipboard),
                 FeatureItem::Primary,
                 FeatureItem::Widget(K::Resource)
             ]
         );
         assert_eq!(s.y[0], TOP + 6.0 * STEP);
         s.advance(1.0 / 60.0);
-        assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
+        assert!(s.y[1] > TOP + 2.0 * STEP && s.y[1] < TOP + 3.0 * STEP);
         s.finish();
         for _ in 0..120 {
             s.advance(1.0 / 60.0);
         }
         assert!(!s.advance(1.0 / 60.0));
         assert!(s.floating.is_none());
-        assert_eq!(s.y[1], TOP);
+        assert_eq!(s.y[1], TOP + 2.0 * STEP);
     }
 
     #[test]
@@ -140,11 +140,11 @@ mod tests {
             s.order,
             [
                 FeatureItem::Widget(K::Weather),
+                FeatureItem::Widget(K::Calendar),
                 FeatureItem::Widget(K::Resource),
                 FeatureItem::Widget(K::Network),
-                FeatureItem::Widget(K::Clipboard),
                 FeatureItem::Widget(K::Battery),
-                FeatureItem::Widget(K::Calendar),
+                FeatureItem::Widget(K::Clipboard),
                 FeatureItem::Primary
             ]
         );

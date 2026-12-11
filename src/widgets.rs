@@ -74,6 +74,15 @@ impl WidgetKind {
         Self::Battery,
         Self::Calendar,
     ];
+    /// Default order shown in the Settings sidebar: 日历日程、实时天气、资源监控、网络监控、设备电量、剪切板.
+    pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
+        Self::Calendar,
+        Self::Weather,
+        Self::Resource,
+        Self::Network,
+        Self::Battery,
+        Self::Clipboard,
+    ];
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -110,13 +119,15 @@ pub enum FeatureItem {
 
 impl FeatureItem {
     pub const COUNT: usize = WidgetKind::COUNT + 1;
+    /// Defaults follow `WidgetKind::DEFAULT_SIDEBAR_ORDER` so the Feature Zone
+    /// fallback order stays in sync with upstream's navigation default order.
     pub const ALL: [Self; Self::COUNT] = [
+        Self::Widget(WidgetKind::Calendar),
+        Self::Widget(WidgetKind::Weather),
         Self::Widget(WidgetKind::Resource),
         Self::Widget(WidgetKind::Network),
-        Self::Widget(WidgetKind::Weather),
-        Self::Widget(WidgetKind::Clipboard),
         Self::Widget(WidgetKind::Battery),
-        Self::Widget(WidgetKind::Calendar),
+        Self::Widget(WidgetKind::Clipboard),
         Self::Primary,
     ];
 
@@ -458,6 +469,10 @@ impl WidgetMonitor {
         }
     }
 
+    pub fn take_calendar_reminders(&mut self) -> Vec<(String, String)> {
+        self.calendar_service.take_due_reminders()
+    }
+
     pub fn snapshot(&self) -> &WidgetSnapshot {
         &self.snapshot
     }
@@ -467,7 +482,7 @@ impl WidgetMonitor {
     }
 
     pub fn trigger_battery_refresh(&mut self) {
-        self.battery_service.poll_if_due(true);
+        self.battery_service.poll_if_due(true, false);
     }
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
@@ -498,8 +513,9 @@ impl WidgetMonitor {
         };
 
         let battery_changed = if cfg.battery_widget_enabled {
+            let is_batt_exp = expanded_widget == Some(WidgetKind::Battery);
             self.battery_service
-                .poll_if_due(expanded_widget == Some(WidgetKind::Battery) && self.snapshot.battery.devices.is_empty());
+                .poll_if_due(is_batt_exp && self.snapshot.battery.devices.is_empty(), is_batt_exp);
             let next_batt = self.battery_service.snapshot();
             if next_batt.revision != self.snapshot.battery.revision {
                 self.snapshot.battery = next_batt;
@@ -1639,6 +1655,24 @@ fn estimate_weather_text_width(text: &str) -> f32 {
     w.max(20.0)
 }
 
+fn estimate_calendar_text_width(text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            w += match ch {
+                ' ' | '.' | ':' => 3.5,
+                'm' | 'w' | 'M' | 'W' => 9.8,
+                _ => 6.6,
+            };
+        } else if ch == '…' {
+            w += 9.5;
+        } else {
+            w += 11.5;
+        }
+    }
+    w
+}
+
 pub fn measure_widget_width(
     cfg: &AppConfig,
     kind: WidgetKind,
@@ -1757,7 +1791,13 @@ pub fn measure_widget_width(
             } else {
                 calendar.compact_label.as_str()
             };
-            (estimate_weather_text_width(lbl) + 6.0).clamp(38.0, 126.0)
+            let title_w = estimate_calendar_text_width(lbl).min(72.0);
+            if calendar.compact_suffix.is_empty() {
+                (title_w + 6.0).clamp(38.0, 90.0)
+            } else {
+                let suf_w = estimate_calendar_text_width(&calendar.compact_suffix);
+                (title_w + 5.0 + suf_w + 6.0).clamp(52.0, 134.0)
+            }
         }
     }
 }
@@ -2146,6 +2186,7 @@ impl CachedText {
 pub struct WidgetRenderer {
     weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
     d2d_factory: Option<ID2D1Factory>,
+    dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     fmt_single_lead: IDWriteTextFormat,
     fmt_single_trail: IDWriteTextFormat,
     fmt_dual_center: IDWriteTextFormat,
@@ -2363,6 +2404,7 @@ impl WidgetRenderer {
         Ok(Self {
             weather_svg: std::cell::RefCell::new(crate::gfx::svg::SvgIconCache::new()),
             d2d_factory,
+            dwrite_factory: gpu.dwrite_factory.clone(),
             fmt_single_lead,
             fmt_single_trail,
             fmt_dual_center,
@@ -3927,7 +3969,80 @@ impl WidgetRenderer {
                         self.round_stroke.as_ref(),
                     );
                 }
-                BatteryDeviceKind::Gamepad | BatteryDeviceKind::Generic => {
+                BatteryDeviceKind::Gamepad => {
+                    let w = r * 1.65;
+                    let h = r * 1.05;
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - w * 0.5,
+                                top: cy - h * 0.5,
+                                right: cx + w * 0.5,
+                                bottom: cy + h * 0.5,
+                            },
+                            radiusX: h * 0.48,
+                            radiusY: h * 0.48,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    if r >= 4.0 {
+                        let dpad_x = cx - w * 0.22;
+                        let dpad_r = r * 0.20;
+                        let inner_sw = (sw * 0.85).max(0.85);
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: dpad_x - dpad_r, y: cy },
+                            D2D_POINT_2F { x: dpad_x + dpad_r, y: cy },
+                            brush,
+                            inner_sw,
+                            self.round_stroke.as_ref(),
+                        );
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: dpad_x, y: cy - dpad_r },
+                            D2D_POINT_2F { x: dpad_x, y: cy + dpad_r },
+                            brush,
+                            inner_sw,
+                            self.round_stroke.as_ref(),
+                        );
+                        let dot = (r * 0.115).clamp(0.55, 0.9);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.17, y: cy - h * 0.13 },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.29, y: cy + h * 0.12 },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                    } else {
+                        let dot = (r * 0.18).clamp(0.55, 0.75);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx - w * 0.20, y: cy },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.20, y: cy },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                BatteryDeviceKind::Generic => {
                     dc.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -3966,19 +4081,60 @@ impl WidgetRenderer {
         } else {
             cal.compact_label.as_str()
         };
-        self.draw_direct_text(
-            dc,
-            lbl,
-            &self.fmt_clip_row,
-            Rect {
-                x: slot.x + 2.0,
-                y: single_line_y(cy),
-                w: (slot.w - 4.0).max(28.0),
-                h: SINGLE_LINE_H,
-            },
-            brush,
-            if cal.has_upcoming { fg } else { muted },
-        );
+        if cal.compact_suffix.is_empty() {
+            self.draw_direct_text(
+                dc,
+                lbl,
+                &self.fmt_single_center,
+                Rect {
+                    x: slot.x + 2.0,
+                    y: single_line_y(cy),
+                    w: (slot.w - 4.0).max(28.0),
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                if cal.has_upcoming { fg } else { muted },
+            );
+        } else {
+            // Measure exact DirectWrite glyph widths so title and countdown sit snugly 5dp apart
+            // with zero awkward gap, while countdown is guaranteed 100% unclipped.
+            let gap = 5.0;
+            let suf_w = self
+                .measure_text_width(&cal.compact_suffix, &self.fmt_single_lead, 72.0)
+                .clamp(22.0, (slot.w - 22.0).max(22.0));
+            let max_title_w = (slot.w - suf_w - gap - 4.0).max(16.0);
+            let actual_title_w = self
+                .measure_text_width(lbl, &self.fmt_clip_row, max_title_w)
+                .min(max_title_w);
+            let total_w = actual_title_w + gap + suf_w;
+            let start_x = slot.x + ((slot.w - total_w) * 0.5).max(2.0);
+            self.draw_direct_text(
+                dc,
+                lbl,
+                &self.fmt_clip_row,
+                Rect {
+                    x: start_x,
+                    y: single_line_y(cy),
+                    w: actual_title_w + 1.5,
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                fg,
+            );
+            self.draw_direct_text(
+                dc,
+                &cal.compact_suffix,
+                &self.fmt_single_lead,
+                Rect {
+                    x: start_x + actual_title_w + gap,
+                    y: single_line_y(cy),
+                    w: suf_w + 2.0,
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                muted,
+            );
+        }
     }
 
     /// Extra-Large pure-flat dual-column Calendar + Up-Next Schedule card
@@ -4037,17 +4193,15 @@ impl WidgetRenderer {
         // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
         let hdr_y = pill.y + 13.0;
         let hdr_title = match view_mode {
-            CalendarViewMode::Day => format!("{}年{}月 ▾", vy, vm),
-            CalendarViewMode::Month => format!("{}年 ▾", vy),
+            CalendarViewMode::Day => format!("{}年{}月", vy, vm),
+            CalendarViewMode::Month => format!("{}年", vy),
             CalendarViewMode::Year => format!("{} - {}", decade_start, decade_start + 11),
         };
-        let drill_w = match view_mode {
-            CalendarViewMode::Day => 98.0,
-            CalendarViewMode::Month => 68.0,
-            CalendarViewMode::Year => 96.0,
-        };
+        let text_w = self.measure_text_width(&hdr_title, &self.fmt_exp_hdr_bold, 110.0);
+        let has_drill = view_mode != CalendarViewMode::Year;
+        let drill_w = (text_w + if has_drill { 20.0 } else { 8.0 }).clamp(58.0, 116.0);
         let drill_r = Rect { x: pill.x + pad_x - 4.0, y: hdr_y, w: drill_w, h: 22.0 };
-        if view_mode != CalendarViewMode::Year {
+        if has_drill {
             layout.zones.push((CalendarHit::DrillUp, drill_r));
             if hover == CalendarHit::DrillUp {
                 let bg = flat_surface(true);
@@ -4064,10 +4218,33 @@ impl WidgetRenderer {
             dc,
             &hdr_title,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y: hdr_y + 0.5, w: drill_w, h: 20.0 },
+            Rect { x: pill.x + pad_x, y: hdr_y + 0.5, w: text_w + 4.0, h: 20.0 },
             brush,
             fg,
         );
+        if has_drill {
+            // Crisp downward linear chevron (v) matching the original downward drill direction
+            let ax = pill.x + pad_x + text_w + 5.0;
+            let ay = hdr_y + 11.0;
+            let chev_col = if hover == CalendarHit::DrillUp { fg } else { muted };
+            unsafe {
+                brush.SetColor(&chev_col);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: ax, y: ay - 1.8 },
+                    D2D_POINT_2F { x: ax + 3.6, y: ay + 2.0 },
+                    brush,
+                    1.45,
+                    self.round_stroke.as_ref(),
+                );
+                dc.DrawLine(
+                    D2D_POINT_2F { x: ax + 3.6, y: ay + 2.0 },
+                    D2D_POINT_2F { x: ax + 7.2, y: ay - 1.8 },
+                    brush,
+                    1.45,
+                    self.round_stroke.as_ref(),
+                );
+            }
+        }
 
         let nav_x = drill_r.x + drill_r.w + 6.0;
         let btn_prev = Rect { x: nav_x, y: hdr_y + 1.0, w: 24.0, h: 20.0 };
@@ -4423,9 +4600,16 @@ impl WidgetRenderer {
             return;
         }
 
-        // Identify Hero "Up Next" event (first undone event on the selected day)
+        // Identify Hero "Up Next" event (prefer ongoing/upcoming undone event on today)
         let (_, _, _, now_min) = crate::calendar::local_now();
-        let hero_idx = events.iter().position(|e| !e.done);
+        let hero_idx = if is_sel_today {
+            events
+                .iter()
+                .position(|e| !e.done && !e.is_ended_at(now_min))
+                .or_else(|| events.iter().position(|e| !e.done))
+        } else {
+            events.iter().position(|e| !e.done)
+        };
         let mut list_top = body_top;
         let mut remaining_indices: Vec<usize> = (0..events.len()).collect();
 
@@ -4470,10 +4654,12 @@ impl WidgetRenderer {
                 match hero.start_min {
                     Some(st) => {
                         let diff = st as i32 - now_min as i32;
-                        if diff <= 0 && diff >= -30 {
+                        if hero.is_ongoing_at(now_min) {
                             "进行中".to_string()
                         } else if diff > 0 {
                             format!("{} 后开始", crate::calendar::format_countdown(diff))
+                        } else if hero.is_ended_at(now_min) {
+                            "已结束".to_string()
                         } else {
                             "今日日程".to_string()
                         }
@@ -4483,20 +4669,26 @@ impl WidgetRenderer {
             } else {
                 "接下来".to_string()
             };
+            let time_s = hero.time_label();
+            let time_box_w = if hero.end_min.is_some() { 86.0 } else { 54.0 };
             self.draw_direct_text(
                 dc,
                 &status_txt,
-                &self.fmt_exp_tiny_left,
-                Rect { x: hr.x + 15.0, y: hr.y + 8.0, w: (hr.w - 76.0).max(50.0), h: 14.0 },
+                &self.fmt_single_lead,
+                Rect {
+                    x: hr.x + 15.0,
+                    y: hr.y + 6.0,
+                    w: (hr.w - time_box_w - 28.0).max(50.0),
+                    h: 17.0,
+                },
                 brush,
                 muted,
             );
-            let time_s = hero.time_label();
             self.draw_direct_text(
                 dc,
                 &time_s,
-                &self.fmt_exp_right_sub,
-                Rect { x: hr.x + hr.w - 60.0, y: hr.y + 8.0, w: 48.0, h: 14.0 },
+                &self.fmt_single_trail,
+                Rect { x: hr.x + hr.w - time_box_w - 12.0, y: hr.y + 6.0, w: time_box_w, h: 17.0 },
                 brush,
                 fg,
             );
@@ -4504,7 +4696,7 @@ impl WidgetRenderer {
                 dc,
                 &hero.title,
                 &self.fmt_exp_hdr_bold,
-                Rect { x: hr.x + 15.0, y: hr.y + 25.0, w: (hr.w - 28.0).max(60.0), h: 21.0 },
+                Rect { x: hr.x + 15.0, y: hr.y + 26.0, w: (hr.w - 28.0).max(60.0), h: 21.0 },
                 brush,
                 fg,
             );
@@ -4580,18 +4772,18 @@ impl WidgetRenderer {
 
             let time_s = ev.time_label();
             let time_x = rr.x + 22.0;
-            let time_w = 38.0;
+            let time_w = 46.0;
             self.draw_direct_text(
                 dc,
                 &time_s,
-                &self.fmt_exp_tiny_left,
-                Rect { x: time_x, y: rr.y, w: time_w, h: rr.h },
+                &self.fmt_single_lead,
+                Rect { x: time_x, y: rr.y - 0.5, w: time_w, h: rr.h },
                 brush,
-                muted,
+                if ev.done { muted } else { fg },
             );
 
             let tag_w = if ev.from_ics { 26.0 } else { 0.0 };
-            let title_x = time_x + time_w + 2.0;
+            let title_x = time_x + time_w + 4.0;
             let title_w = (rr.x + rr.w - title_x - tag_w - 8.0).max(40.0);
             self.draw_direct_text(
                 dc,
@@ -6591,6 +6783,27 @@ impl WidgetRenderer {
         }
     }
 
+    fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(wide, fmt, max_w.max(8.0), 24.0)
+            else {
+                return estimate_calendar_text_width(text).min(max_w);
+            };
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.min(max_w)
+            } else {
+                estimate_calendar_text_width(text).min(max_w)
+            }
+        })
+    }
+
     fn draw_direct_text(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -7751,6 +7964,7 @@ fn compute_widget_cache_key(
     if cfg.calendar_widget_enabled {
         mix(&mut h, snap.calendar.revision);
         mix(&mut h, fnv_str(&snap.calendar.compact_label));
+        mix(&mut h, fnv_str(&snap.calendar.compact_suffix));
     }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
@@ -8164,20 +8378,28 @@ mod tests {
         let pill = Rect { x: 100.0, y: 10.0, w: 500.0, h: 28.0 };
         let hits = compute_widget_hit_rects_split(frame, pill, false, 0.0, 0.0, false);
 
-        // All 3 active widgets must have non-empty hit rects inside pill bounds
+        // Every active widget must have a non-empty hit rect inside pill bounds
         for (_, r) in hits {
-            assert!(r.w > 20.0);
-            assert_eq!(r.y, pill.y);
-            assert_eq!(r.h, pill.h);
-            assert!(r.x >= pill.x);
-            assert!(r.x + r.w <= pill.x + pill.w + 1.0);
+            if r.w > 0.0 {
+                assert!(r.w > 20.0);
+                assert_eq!(r.y, pill.y);
+                assert_eq!(r.h, pill.h);
+                assert!(r.x >= pill.x);
+                assert!(r.x + r.w <= pill.x + pill.w + 1.0);
+            }
         }
-        // Adjacent widgets must not overlap
-        let r0 = hits[0].1;
-        let r1 = hits[1].1;
-        let r2 = hits[2].1;
-        assert!(r0.x + r0.w <= r1.x + 0.1);
-        assert!(r1.x + r1.w <= r2.x + 0.1);
+        // Adjacent widgets in *display order* must not overlap. The hit array is
+        // indexed by WidgetKind, which is independent of the drag/sidebar order.
+        let mut rects: Vec<Rect> = hits
+            .iter()
+            .map(|(_, r)| *r)
+            .filter(|r| r.w > 0.0)
+            .collect();
+        rects.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        assert!(rects.len() >= 3);
+        for pair in rects.windows(2) {
+            assert!(pair[0].x + pair[0].w <= pair[1].x + 0.1);
+        }
     }
 
     #[test]

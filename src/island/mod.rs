@@ -22,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
     GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -36,6 +37,7 @@ use crate::config::{
 };
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine, LiquidGlassStyle};
+use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -471,6 +473,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
+    toast_comet: ToastCometRenderer,
     capture_excluded: bool,
 
     // Spring physics state
@@ -529,6 +532,7 @@ pub struct IslandWindow {
     pub needs_gpu_recovery: bool,
     last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
+    toast_started_at: Option<Instant>,
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
     banner_width:f32,
@@ -557,10 +561,13 @@ pub struct IslandWindow {
     lyric_countdown_remaining: f32,
     lyric_karaoke_scan: Option<(usize, usize, f32)>,
     canvas_shrink_eligible_at: Option<Instant>,
+    last_screen_pill: Option<(f32, f32, f32, f32)>,
+    last_flicker_log_at: Option<Instant>,
     xiaoyu: XiaoyuController,
     widget_monitor: crate::widgets::WidgetMonitor,
     widget_anim: crate::widgets::WidgetAnimator,
     clipboard_store: crate::clipboard::ClipboardStore,
+    clipboard_resync_at: Option<Instant>,
     clipboard_filter: crate::clipboard::ClipboardFilter,
     clipboard_cat_pos: Spring,
     clipboard_cat_alpha: Spring,
@@ -746,6 +753,7 @@ impl IslandWindow {
                 renderer,
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
+                toast_comet: ToastCometRenderer::new(),
                 capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
                 width_approaching_from_above: false,
@@ -793,6 +801,7 @@ impl IslandWindow {
                 needs_gpu_recovery: false,
                 last_position: cfg.island_position,
                 active_toast: None,
+                toast_started_at: None,
                 toast_expires_at: None,
                 active_banner: None,
                 banner_width:0.0,
@@ -819,10 +828,13 @@ impl IslandWindow {
                 lyric_countdown_remaining: 0.0,
                 lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
+                last_screen_pill: None,
+                last_flicker_log_at: None,
                 xiaoyu,
                 widget_monitor,
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
                 clipboard_store,
+                clipboard_resync_at: None,
                 clipboard_filter: crate::clipboard::ClipboardFilter::All,
                 clipboard_cat_pos: Spring::new(0.0, 340.0, 0.08),
                 clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
@@ -852,11 +864,44 @@ impl IslandWindow {
     }
 
     pub fn show_toast(&mut self, notif: ToastNotification) {
+        let now = Instant::now();
         self.active_toast = Some(notif);
-        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
+        self.toast_started_at = Some(now);
+        self.toast_expires_at = Some(now + Duration::from_secs(5));
         self.expanded = false;
         self.expand_hover_bridge = None;
         self.dirty = true;
+    }
+
+    fn dispatch_due_calendar_reminders(&mut self, cfg: &AppConfig) {
+        if !cfg.calendar_widget_enabled {
+            return;
+        }
+        let reminders = self.widget_monitor.take_calendar_reminders();
+        if let Some((title, time_label)) = reminders.into_iter().next() {
+            if cfg.toast_enabled {
+                crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
+            }
+            let now = Instant::now();
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            self.show_toast(ToastNotification {
+                id,
+                aumid: String::new(),
+                launch: String::new(),
+                activation_type: String::new(),
+                app_name: "日历日程".to_string(),
+                title,
+                body: format!("日程时间已到（{}）", time_label),
+                time_label,
+                avatar: None,
+                avatar_circle: false,
+                app_icon: None,
+                received_at: now,
+            });
+        }
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
@@ -914,6 +959,7 @@ impl IslandWindow {
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
         let taken = self.active_toast.take();
         if taken.is_some() {
+            self.toast_started_at = None;
             self.toast_expires_at = None;
             self.dirty = true;
         }
@@ -924,6 +970,10 @@ impl IslandWindow {
         if !cfg.clipboard_widget_enabled {
             return false;
         }
+        // Windows Win+V history service (`cbdhsvc`) often commits the newly copied item
+        // 100-350ms AFTER `WM_CLIPBOARDUPDATE` fires. Schedule an automatic one-shot resync
+        // so the compact island count updates immediately without needing to open the card!
+        self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
         if self
             .clipboard_store
             .on_clipboard_update(cfg.clipboard_max_items as usize)
@@ -1094,6 +1144,7 @@ impl IslandWindow {
         if !self.is_visible {
             self.renderer.release_hidden_surfaces();
             self.liquid_glass.release_resources();
+            self.toast_comet.release_swap_chain_target();
         }
     }
 
@@ -1420,7 +1471,7 @@ impl IslandWindow {
     }
 
     pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
-        self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render())
+        self.dirty || (self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render()))
     }
 
     /// True only during active morph/transition/drag bursts where trimming could cause micro-stutter.
@@ -1446,6 +1497,8 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.clipboard_cat_pos.is_active(0.002)
+            || self.clipboard_cat_alpha.is_active(0.002)
             || self.pager.is_active()
             || self.widget_anim.is_active()
             || self.cover_transition > 0.0
@@ -1453,6 +1506,11 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
+            || (self.active_toast.is_some()
+                && self.motion_enabled
+                && self
+                    .toast_started_at
+                    .is_some_and(|s| s.elapsed().as_secs_f32() < 4.95))
             || (self.passthrough_fade - self.passthrough_target).abs() > 0.001
             || self
                 .xiaoyu
@@ -1513,6 +1571,7 @@ impl IslandWindow {
             };
             self.renderer.release_transient_blur_surfaces();
             self.liquid_glass.release_swap_chain_target();
+            self.toast_comet.release_swap_chain_target();
             self.dc.SetTarget(None);
             self.target_bitmap = dummy;
             let resized = self
@@ -1549,18 +1608,32 @@ impl IslandWindow {
                 win_y,
                 w_px,
                 h_px,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
             );
             self.composition.resize(w_px as f32, h_px as f32);
             self.renderer.set_canvas_dpi(target_dpi);
             self.last_region = None;
             self.side_outline = None;
+            self.last_screen_pill = None;
             self.dirty = true;
             logger::info(
                 "ISLAND",
                 &format!("Surface resized: {w_px}x{h_px}px (canvas_w={target_canvas_w_dip:.0}dp @ {target_dpi:.0} DPI)"),
             );
         }
+    }
+
+    /// Returns true only when screen coordinates fall inside the actual island pill
+    /// (excludes outer visual-only halos such as the Toast cosmic comet border).
+    pub fn point_inside_pill(&self, x_scr: i32, y_scr: i32) -> bool {
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr).is_err() } {
+            return true;
+        }
+        let scale = (self.dpi / 96.0).max(0.5);
+        let lx = (x_scr - wr.left) as f32 / scale;
+        let ly = (y_scr - wr.top) as f32 / scale;
+        self.renderer.layout.pill.contains(lx, ly)
     }
 
     /// Keeps input within the pill pixels without clipping fractional visual alpha.
@@ -1570,16 +1643,18 @@ impl IslandWindow {
         radius: f32,
         material: GlassMaterial,
         side: Option<Side>,
+        comet_margin_dip: f32,
     ) {
         // The side scan already rounds its full silhouette outward, including
         // the two concave fillets. Inflating the body here would admit empty
         // corner pixels into the HWND during fractional-DPI morphs.
+        let scale = self.dpi / 96.0;
         let padding = if side.is_some() {
             0.0
         } else {
-            region_padding(&self.composition, material)
+            region_padding(&self.composition, material) + comet_margin_dip * scale
         };
-        let region = pixel_region(pill, radius, self.dpi / 96.0, padding, side);
+        let region = pixel_region(pill, radius, scale, padding, side);
         let redraw = self.composition.uses_hwnd_acrylic();
         if self.last_region != Some(region)
             && apply_window_region(self.hwnd, region, &mut self.region_buffer, redraw)
@@ -1608,11 +1683,38 @@ impl IslandWindow {
                 self.dirty = true;
             }
         }
+        if cfg.clipboard_widget_enabled {
+            let resync_due = self
+                .clipboard_resync_at
+                .is_some_and(|at| Instant::now() >= at);
+            if resync_due {
+                self.clipboard_resync_at = None;
+                if self
+                    .clipboard_store
+                    .sync_from_system(cfg.clipboard_max_items as usize)
+                {
+                    self.widget_monitor
+                        .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                    self.dirty = true;
+                }
+            } else if self.clipboard_store.has_sequence_changed() {
+                self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
+                if self
+                    .clipboard_store
+                    .on_clipboard_update(cfg.clipboard_max_items as usize)
+                {
+                    self.widget_monitor
+                        .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                    self.dirty = true;
+                }
+            }
+        }
         if !cfg.island_position.is_side()
             && self.widget_monitor.poll(cfg, self.active_expanded_widget())
         {
             self.dirty = true;
         }
+        self.dispatch_due_calendar_reminders(cfg);
 
         let mut pt = POINT::default();
         let mut wr = RECT::default();
@@ -1688,7 +1790,44 @@ impl IslandWindow {
         let in_expand_bridge = if self.expanded && cfg.collapse_trigger == CollapseTrigger::Leave {
             if let Some(bridge) = self.expand_hover_bridge {
                 let pad = (3.0 * scale).round() as i32;
-                let hit = point_in_screen_rect(pt.x, pt.y, bridge, pad);
+                let expanded_rect = if !cfg.island_position.is_side()
+                    && layout.pill.w > 1.0
+                    && layout.pill.h > 1.0
+                {
+                    let cx = layout.pill.x + layout.pill.w * 0.5;
+                    let ew = if self.morph_spring.target > 0.5 && self.width_spring.target > 1.0 {
+                        self.width_spring.target
+                    } else {
+                        layout.pill.w
+                    };
+                    let eh = if self.morph_spring.target > 0.5 && self.height_spring.target > 1.0 {
+                        self.height_spring.target.max(layout.pill.h)
+                    } else {
+                        layout.pill.h
+                    };
+                    let ex = cx - ew * 0.5;
+                    let ey = match cfg.island_position {
+                        IslandPosition::Bottom => layout.pill.y + layout.pill.h - eh,
+                        _ => layout.pill.y,
+                    };
+                    Some(RECT {
+                        left: wr.left + (ex * scale).round() as i32,
+                        top: wr.top + (ey * scale).round() as i32,
+                        right: wr.left + ((ex + ew) * scale).round() as i32,
+                        bottom: wr.top + ((ey + eh) * scale).round() as i32,
+                    })
+                } else {
+                    None
+                };
+                let is_bottom = cfg.island_position == IslandPosition::Bottom;
+                let hit = point_in_expand_bridge(
+                    pt.x,
+                    pt.y,
+                    bridge,
+                    expanded_rect,
+                    is_bottom,
+                    pad,
+                );
                 if !hit {
                     self.expand_hover_bridge = None;
                 }
@@ -1699,6 +1838,11 @@ impl IslandWindow {
         } else {
             false
         };
+        let in_pager_keep_zone = self.expanded
+            && cfg.collapse_trigger == CollapseTrigger::Leave
+            && !cfg.island_position.is_side()
+            && point_in_pager_keep_margin(layout, lx, ly, PAGER_OUTER_KEEP_MARGIN_DIP);
+        let in_keep_alive = in_expand_bridge || in_pager_keep_zone;
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
@@ -1756,7 +1900,7 @@ impl IslandWindow {
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.hover_enter_at = None;
-                self.hover_leave_at = if in_expand_bridge {
+                self.hover_leave_at = if in_keep_alive {
                     None
                 } else {
                     Some(Instant::now())
@@ -1766,7 +1910,7 @@ impl IslandWindow {
             if self.expanded {
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
-                        if in_expand_bridge {
+                        if in_keep_alive {
                             self.hover_leave_at = None;
                         } else {
                             let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
@@ -2303,6 +2447,7 @@ impl IslandWindow {
         if let Some(exp) = self.toast_expires_at {
             if Instant::now() >= exp {
                 self.active_toast = None;
+                self.toast_started_at = None;
                 self.toast_expires_at = None;
                 self.dirty = true;
             }
@@ -2712,6 +2857,7 @@ impl IslandWindow {
         if widgets_visible && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
             self.dirty = true;
         }
+        self.dispatch_due_calendar_reminders(cfg);
         let standalone_widgets = widgets_visible
             && !media.has_session
             && !self.xiaoyu.is_visible()
@@ -2883,6 +3029,16 @@ impl IslandWindow {
             || passthrough_animating
             || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
+        let toast_comet_progress = if self.active_toast.is_some() && self.motion_enabled {
+            self.toast_started_at.map(|started| {
+                // Finish 50ms before the 5.0s toast closes for harmonious completion
+                let anim_dur = 5.0 - 0.050;
+                (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
+            })
+        } else {
+            None
+        };
+        let toast_comet_active = toast_comet_progress.is_some_and(|p| p < 1.0);
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.banner_phase != 0
@@ -2890,7 +3046,8 @@ impl IslandWindow {
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
             || self.xiaoyu.wants_high_refresh(!side_mode)
-            || self.dragging_seek;
+            || self.dragging_seek
+            || toast_comet_active;
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
@@ -2952,10 +3109,28 @@ impl IslandWindow {
                 self.canvas_h_dip
             };
             self.canvas_shrink_eligible_at = None;
+            logger::info(
+                "FLICKER",
+                &format!(
+                    "Canvas grow {:.0}x{:.0} -> {:.0}x{:.0} (target={:.0}x{:.0} morph={} xiaoyu={})",
+                    self.canvas_w_dip,
+                    self.canvas_h_dip,
+                    next_cw,
+                    next_ch,
+                    target_w,
+                    target_h,
+                    morph_active,
+                    self.xiaoyu.is_visible()
+                ),
+            );
             self.resize_surface(gpu, self.dpi, next_cw, next_ch);
         } else if !morph_active
             && !self.lyric_transitioning
             && !self.dragging_seek
+            && !self.expanded
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !self.xiaoyu.is_visible()
             && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
             && target_w <= base_w - 40.0
             && self.width_spring.value <= base_w - 40.0
@@ -2966,8 +3141,15 @@ impl IslandWindow {
                     self.canvas_shrink_eligible_at =
                         Some(now + Duration::from_secs(CANVAS_SHRINK_COOLDOWN_SECS));
                 }
-                Some(deadline) if now >= deadline || !media.has_session => {
+                Some(deadline) if now >= deadline => {
                     self.canvas_shrink_eligible_at = None;
+                    logger::info(
+                        "FLICKER",
+                        &format!(
+                            "Canvas cooldown shrink {:.0}x{:.0} -> {:.0}x{:.0}",
+                            self.canvas_w_dip, self.canvas_h_dip, base_w, base_h
+                        ),
+                    );
                     self.resize_surface(gpu, self.dpi, base_w, base_h);
                     self.trim_after = Some(now + Duration::from_secs(1));
                 }
@@ -3052,6 +3234,8 @@ impl IslandWindow {
             self.side_outline = None;
             self.composition.clear_side_outline();
         }
+        self.composition
+            .set_outer_overflow(!side_mode && toast_comet_active);
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
@@ -3061,7 +3245,12 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        self.sync_window_rgn(pill, corner_r, cfg.material, side);
+        let comet_margin_dip = if !side_mode && toast_comet_active {
+            COMET_OUTER_MARGIN_DIP
+        } else {
+            0.0
+        };
+        self.sync_window_rgn(pill, corner_r, cfg.material, side, comet_margin_dip);
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
@@ -3227,10 +3416,87 @@ impl IslandWindow {
             liquid_glass_prepass,
         );
 
+        // 3. Render outer Toast comet / meteor streaming border via native D3D11 HLSL shader
+        //    strictly OUTSIDE the pill silhouette (unclipped by Composition when active).
+        if !side_mode && passthrough_opacity > 0.001 {
+            if let Some(progress) = toast_comet_progress {
+                if progress < 1.0 {
+                    let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                    unsafe { self.dc.SetTarget(None) };
+                    self.toast_comet.render_to_swap_chain(
+                        gpu,
+                        &self.swap_chain,
+                        target_px.width,
+                        target_px.height,
+                        self.dpi,
+                        pill,
+                        corner_r,
+                        progress,
+                        cfg.is_dark_effective(),
+                        self.created_at.elapsed().as_secs_f32(),
+                    );
+                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                }
+            }
+        }
+
+        // Detect & log any abnormal single-frame screen-space pill jump for flicker diagnosis
+        if let Some(wr) = {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(self.hwnd, &mut r).ok().map(|_| r) }
+        } {
+            let cur = (
+                wr.left as f32 + pixels.x + pixels.w * 0.5,
+                wr.top as f32 + pixels.y,
+                pixels.w,
+                pixels.h,
+            );
+            if let Some((pcx, py, pw, ph)) = self.last_screen_pill {
+                let dcx = (cur.0 - pcx).abs();
+                let dy = (cur.1 - py).abs();
+                if (dcx > 12.0 || dy > 12.0)
+                    && self
+                        .last_flicker_log_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                {
+                    self.last_flicker_log_at = Some(now);
+                    logger::warn(
+                        "FLICKER",
+                        &format!(
+                            "Screen pill jump dcx={:.1}px dy={:.1}px dw={:.1}px dh={:.1}px canvas={:.0}x{:.0} morph_t={:.2} track_blur={:.2} xiaoyu={}",
+                            dcx,
+                            dy,
+                            cur.2 - pw,
+                            cur.3 - ph,
+                            self.canvas_w_dip,
+                            self.canvas_h_dip,
+                            morph_t,
+                            self.track_blur_pulse,
+                            self.xiaoyu.is_visible()
+                        ),
+                    );
+                }
+            }
+            self.last_screen_pill = Some(cur);
+        }
+
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
         // DWM composites the surface on hardware VSync, and main() paces continuous animation
         // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
         let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if present_hr.is_err()
+            && present_hr != DXGI_ERROR_DEVICE_REMOVED
+            && present_hr != DXGI_ERROR_DEVICE_RESET
+            && self
+                .last_flicker_log_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_flicker_log_at = Some(now);
+            logger::warn(
+                "FLICKER",
+                &format!("SwapChain Present abnormal HRESULT=0x{:08X}", present_hr.0 as u32),
+            );
+        }
         self.trim_after = Some(now + Duration::from_secs(8));
 
         if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
@@ -3246,29 +3512,34 @@ impl IslandWindow {
             return;
         }
 
-        // Update FPS meter on a responsive 0.25s window so high-refresh (280/300Hz) bursts
-        // are not diluted by adjacent 60Hz ambient-timer intervals in a 1-second average.
-        self.fps_frames += 1;
+        // Update FPS meter on a responsive 0.25s window; reset cleanly when waking from idle
+        // so prior idle time never dilutes the live interactive refresh rate readout.
         let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
-        if win_elapsed >= 0.25 {
-            self.current_fps = (self.fps_frames as f32) / win_elapsed;
-            self.fps_frames = 0;
+        if self.fps_frames == 0 && win_elapsed > 0.15 {
             self.fps_window_start = Instant::now();
-            if !self.fps_logged && self.created_at.elapsed().as_secs() >= 3 {
-                self.fps_logged = true;
-                logger::info(
-                    "PERF",
-                    &format!(
-                        "Live render={:.1} FPS (perf_mode={}) | WASAPI 5-bands=[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
-                        self.current_fps,
-                        cfg.performance_mode,
-                        spectrum_levels[0],
-                        spectrum_levels[1],
-                        spectrum_levels[2],
-                        spectrum_levels[3],
-                        spectrum_levels[4]
-                    ),
-                );
+            self.fps_frames = 1;
+        } else {
+            self.fps_frames += 1;
+            if win_elapsed >= 0.25 {
+                self.current_fps = (self.fps_frames as f32) / win_elapsed;
+                self.fps_frames = 0;
+                self.fps_window_start = Instant::now();
+                if !self.fps_logged && self.created_at.elapsed().as_secs() >= 3 {
+                    self.fps_logged = true;
+                    logger::info(
+                        "PERF",
+                        &format!(
+                            "Live render={:.1} FPS (perf_mode={}) | WASAPI 5-bands=[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
+                            self.current_fps,
+                            cfg.performance_mode,
+                            spectrum_levels[0],
+                            spectrum_levels[1],
+                            spectrum_levels[2],
+                            spectrum_levels[3],
+                            spectrum_levels[4]
+                        ),
+                    );
+                }
             }
         }
 
@@ -3749,10 +4020,102 @@ mod pager_tests {
             right: 1180,
             bottom: 36,
         };
+        let expanded_card = RECT {
+            left: 860,
+            top: 8,
+            right: 1060,
+            bottom: 150,
+        };
         // Stationary cursor on right wing stays inside bridge (with 3px pad)
         assert!(point_in_screen_rect(1170, 20, compact_wing, 3));
-        // Moving down below the compact wing exits the bridge cleanly
-        assert!(!point_in_screen_rect(1170, 50, compact_wing, 3));
+        // Diagonal corridor inside left & right triangles stays retained while moving to expanded card
+        assert!(point_in_expand_bridge(
+            820,
+            70,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        assert!(point_in_expand_bridge(
+            1100,
+            70,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        // Below the diagonal hypotenuse exits the bridge cleanly
+        assert!(!point_in_expand_bridge(
+            750,
+            120,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        assert!(!point_in_expand_bridge(
+            1170,
+            120,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        // Bottom island mirrors triangles upward
+        let bottom_compact = RECT {
+            left: 740,
+            top: 1044,
+            right: 1180,
+            bottom: 1072,
+        };
+        let bottom_expanded = RECT {
+            left: 860,
+            top: 930,
+            right: 1060,
+            bottom: 1072,
+        };
+        assert!(point_in_expand_bridge(
+            820,
+            1000,
+            bottom_compact,
+            Some(bottom_expanded),
+            true,
+            3
+        ));
+        assert!(!point_in_expand_bridge(
+            750,
+            950,
+            bottom_compact,
+            Some(bottom_expanded),
+            true,
+            3
+        ));
+        // Pager outer 10dp keep-alive margin retains slight overshoot outside prev/next buttons
+        let mut layout = renderer::IslandLayout::default();
+        layout.pill = renderer::Rect {
+            x: 100.0,
+            y: 10.0,
+            w: 320.0,
+            h: 142.0,
+        };
+        layout.btn_page_prev = renderer::Rect {
+            x: 101.0,
+            y: 64.0,
+            w: 14.0,
+            h: 34.0,
+        };
+        layout.btn_page_next = renderer::Rect {
+            x: 405.0,
+            y: 64.0,
+            w: 14.0,
+            h: 34.0,
+        };
+        assert!(point_in_pager_keep_margin(&layout, 92.0, 80.0, 10.0));
+        assert!(point_in_pager_keep_margin(&layout, 428.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 88.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 432.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 95.0, 20.0, 10.0));
         // Micro-jitter <= 3px does not clear collapse anchor, deliberate move >= 4px does
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
@@ -3793,9 +4156,104 @@ mod pager_tests {
     }
 }
 
+const PAGER_OUTER_KEEP_MARGIN_DIP: f32 = 10.0;
+
 #[inline]
 fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
+
+/// Checks whether `(x, y)` lies inside the pre-expand compact pill footprint or the left/right
+/// diagonal safe triangles connecting the compact wings to the expanded card's outer corners.
+fn point_in_expand_bridge(
+    x: i32,
+    y: i32,
+    bridge: RECT,
+    expanded: Option<RECT>,
+    is_bottom: bool,
+    pad: i32,
+) -> bool {
+    if point_in_screen_rect(x, y, bridge, pad) {
+        return true;
+    }
+    let Some(exp) = expanded else {
+        return false;
+    };
+    let b_left = bridge.left - pad;
+    let b_right = bridge.right + pad;
+    let b_top = bridge.top - pad;
+    let b_bottom = bridge.bottom + pad;
+    let e_left = exp.left - pad;
+    let e_right = exp.right + pad;
+    let e_top = exp.top - pad;
+    let e_bottom = exp.bottom + pad;
+
+    if !is_bottom {
+        let dy = e_bottom - b_bottom;
+        if dy > 0 && y >= b_bottom && y <= e_bottom {
+            let t = (y - b_bottom) as f32 / dy as f32;
+            if b_left < e_left {
+                let min_x = b_left as f32 + t * (e_left - b_left) as f32;
+                if (x as f32) >= min_x && x <= e_left {
+                    return true;
+                }
+            }
+            if b_right > e_right {
+                let max_x = b_right as f32 + t * (e_right - b_right) as f32;
+                if x >= e_right && (x as f32) <= max_x {
+                    return true;
+                }
+            }
+        }
+    } else {
+        let dy = b_top - e_top;
+        if dy > 0 && y >= e_top && y <= b_top {
+            let t = (b_top - y) as f32 / dy as f32;
+            if b_left < e_left {
+                let min_x = b_left as f32 + t * (e_left - b_left) as f32;
+                if (x as f32) >= min_x && x <= e_left {
+                    return true;
+                }
+            }
+            if b_right > e_right {
+                let max_x = b_right as f32 + t * (e_right - b_right) as f32;
+                if x >= e_right && (x as f32) <= max_x {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Retains expanded state when the cursor overshoots up to `margin` DIPs outside a visible pager button.
+#[inline]
+fn point_in_pager_keep_margin(
+    layout: &renderer::IslandLayout,
+    lx: f32,
+    ly: f32,
+    margin: f32,
+) -> bool {
+    let pill_top = layout.pill.y;
+    let pill_bottom = layout.pill.y + layout.pill.h;
+    let prev = layout.btn_page_prev;
+    if prev.w > 0.0 && prev.h > 0.0 {
+        let y0 = (prev.y - 6.0).max(pill_top);
+        let y1 = (prev.y + prev.h + 6.0).min(pill_bottom);
+        if ly >= y0 && ly <= y1 && lx >= layout.pill.x - margin && lx <= layout.pill.x + 2.0 {
+            return true;
+        }
+    }
+    let next = layout.btn_page_next;
+    if next.w > 0.0 && next.h > 0.0 {
+        let y0 = (next.y - 6.0).max(pill_top);
+        let y1 = (next.y + next.h + 6.0).min(pill_bottom);
+        let pill_right = layout.pill.x + layout.pill.w;
+        if ly >= y0 && ly <= y1 && lx >= pill_right - 2.0 && lx <= pill_right + margin {
+            return true;
+        }
+    }
+    false
 }
 
 fn step_passthrough_fade(current: f32, target: f32, dt: f32, motion_enabled: bool) -> (f32, f32, bool) {
