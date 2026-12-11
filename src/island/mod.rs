@@ -2716,11 +2716,16 @@ impl IslandWindow {
             && !media.has_session
             && !self.xiaoyu.is_visible()
             && cfg.idle_content == IdleContent::Blank;
+        // Hiding the primary zone leaves the compact island with the widget
+        // strip only. `standalone_widgets` itself stays untouched so expanded
+        // pages (media / idle panel and session paging) keep working.
+        let compact_widgets_only =
+            standalone_widgets || (widgets_visible && !cfg.primary_zone_enabled);
         let weather_snap = &self.widget_monitor.snapshot().weather;
         let clip_snap = &self.widget_monitor.snapshot().clipboard;
         let cal_snap = &self.widget_monitor.snapshot().calendar;
         let (compact_width, widget_base_w) = if widgets_visible {
-            if standalone_widgets {
+            if compact_widgets_only {
                 (
                     crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap, cal_snap),
                     0.0,
@@ -2864,7 +2869,7 @@ impl IslandWindow {
             &self.widget_monitor.snapshot().clipboard,
             &self.widget_monitor.snapshot().calendar,
             side_mode,
-            standalone_widgets,
+            compact_widgets_only,
             dt,
             self.motion_enabled,
         );
@@ -3111,6 +3116,7 @@ impl IslandWindow {
         // Primary-zone insertion shift: how far the lyric/idle block moves right
         // when functional widgets flank both sides.
         let primary_shift = if !side_mode
+            && cfg.primary_zone_enabled
             && self.active_toast.is_none()
             && self.active_banner.is_none()
             && morph_t < 0.25
@@ -3179,7 +3185,7 @@ impl IslandWindow {
             widget_base_w,
             self.widget_monitor.snapshot(),
             widget_anim_frame,
-            standalone_widgets,
+            compact_widgets_only,
             displayed_target,
             if self.active_toast.is_none() && self.active_banner.is_none() {
                 expanded_page_nav(

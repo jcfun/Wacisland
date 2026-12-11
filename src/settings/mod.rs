@@ -1118,8 +1118,6 @@ impl ResetField {
             }
             Self::PrimaryZoneEnabled => {
                 cfg.primary_zone_enabled = def.primary_zone_enabled;
-                cfg.primary_zone_position = def.primary_zone_position;
-                cfg.sync_feature_order();
             }
         }
         true
@@ -2370,8 +2368,7 @@ impl SettingsWindow {
             }
             ControlId::TogglePrimaryZone => {
                 cfg.primary_zone_enabled = !cfg.primary_zone_enabled;
-                cfg.sync_feature_order();
-                logger::info("SETTINGS", &format!("Primary zone -> {}", cfg.primary_zone_enabled));
+                logger::info("SETTINGS", &format!("Primary zone display -> {}", cfg.primary_zone_enabled));
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnCalendarToggleComposer => {
@@ -2752,7 +2749,7 @@ impl SettingsWindow {
         unsafe { self.dc.PopAxisAlignedClip(); }
     }
 
-    fn render_sidebar_features(&mut self, theme: Theme, cfg: &AppConfig) {
+    fn render_sidebar_features(&mut self, theme: Theme) {
         // Draw the lifted row last, above siblings and their hit zones.
         let mut order = [FeatureItem::Primary; FeatureItem::COUNT];
         let mut n = 0;
@@ -2770,13 +2767,11 @@ impl SettingsWindow {
                 FeatureItem::Widget(WidgetKind::Calendar) => (SettingsTab::WidgetCalendar, IconKind::Calendar, WidgetKind::Calendar.label_zh()),
                 FeatureItem::Primary => (SettingsTab::WidgetLyrics, IconKind::Lyrics, "歌词与待机"),
             };
-            // Turning the primary zone switch off removes it from drag ordering.
-            let disabled = item == FeatureItem::Primary && !cfg.primary_zone_enabled;
             let lift = if self.sidebar.floating == Some(item) { self.sidebar.lift } else { 0.0 };
             let nr = Rect { x: 8.0, y: self.sidebar.y[item.index()], w: 156.0, h: 30.0 };
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
-                || (!disabled && self.hovered == Some(ControlId::SidebarGrip(item)));
+                || self.hovered == Some(ControlId::SidebarGrip(item));
             if lift > 0.0 {
                 // Small layered falloff avoids a blur bitmap/effect allocation.
                 for pad in (1..=5).rev() {
@@ -2801,24 +2796,18 @@ impl SettingsWindow {
                         a: lift, ..theme.text_primary });
             }
             self.svg.draw(&self.dc, icon, nr.x + 18.0, nr.y + 15.0, 14.0,
-                if active { theme.icon_primary } else { theme.icon_muted },
-                if disabled { 0.45 } else { 1.0 });
+                if active { theme.icon_primary } else { theme.icon_muted }, 1.0);
             draw_text_s(&self.dc, label, &self.fmt_nav,
                 Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
-                if disabled { theme.text_muted }
-                else if active { theme.text_primary } else { theme.text_secondary });
+                if active { theme.text_primary } else { theme.text_secondary });
             // Two rounded bars with a generous 26 DIP grab target.
-            if !disabled {
-                for offset in [-2.0, 2.0] {
-                    fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
-                        y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
-                }
+            for offset in [-2.0, 2.0] {
+                fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
+                    y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
             }
             self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
-            if !disabled {
-                self.zones.push(HitZone { id: ControlId::SidebarGrip(item),
-                    rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
-            }
+            self.zones.push(HitZone { id: ControlId::SidebarGrip(item),
+                rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
         }
     }
 
@@ -3103,7 +3092,7 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            self.render_sidebar_features(theme, cfg);
+            self.render_sidebar_features(theme);
 
             // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
@@ -7978,7 +7967,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, card, IconKind::Lyrics,
             "开启歌词与待机显示",
-            "开启后可与其他功能组件一起拖动横线调整灵动岛显示顺序",
+            "开启后在灵动岛显示歌词、待机与媒体内容",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let toggle = Rect {

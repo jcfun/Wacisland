@@ -411,8 +411,8 @@ pub struct AppConfig {
     /// Number of leading widgets drawn before the primary (lyric / idle) zone.
     /// Derived from the Feature Zone order; 0 = primary leftmost, N = rightmost.
     pub primary_zone_order: usize,
-    /// Whether the primary zone takes part in the Feature Zone drag ordering.
-    /// When off it stays at the default leftmost position and the row is disabled.
+    /// Whether the primary (lyric / idle / media) zone is drawn on the compact
+    /// island. Purely a display switch: it never changes the drag ordering.
     pub primary_zone_enabled: bool,
     /// Index of the primary zone row inside the Feature Zone list (0..=WidgetKind::COUNT).
     pub primary_zone_position: usize,
@@ -889,8 +889,8 @@ impl AppConfig {
 
     /// Feature Zone drag order is the only source of truth for the island layout:
     /// `widget_order` mirrors enabled widgets in `sidebar_order`, and the primary
-    /// zone insertion point follows its row position. Disabling the primary zone
-    /// pins it back to the default leftmost slot.
+    /// zone insertion point follows its row position. The display switch only
+    /// controls whether the primary zone is drawn, never the drag ordering.
     pub fn sync_feature_order(&mut self) {
         self.widget_order = self
             .sidebar_order
@@ -899,14 +899,10 @@ impl AppConfig {
             .filter(|&kind| self.is_widget_enabled(kind))
             .collect();
         let pos = self.primary_zone_position.min(self.sidebar_order.len());
-        self.primary_zone_order = if self.primary_zone_enabled {
-            self.sidebar_order[..pos]
-                .iter()
-                .filter(|&&kind| self.is_widget_enabled(kind))
-                .count()
-        } else {
-            0
-        };
+        self.primary_zone_order = self.sidebar_order[..pos]
+            .iter()
+            .filter(|&&kind| self.is_widget_enabled(kind))
+            .count();
         self.clamp_primary_zone_order();
     }
 
@@ -1312,14 +1308,15 @@ mod tests {
         assert_eq!(cfg.primary_zone_position, 3);
         assert_eq!(cfg.primary_zone_order, 3);
 
-        // Turning the switch off pins the primary zone back to the leftmost slot.
+        // The display switch never touches drag ordering: the insertion point
+        // and widget sequence stay exactly as dragged.
         cfg.primary_zone_enabled = false;
         cfg.sanitize();
-        assert_eq!(cfg.primary_zone_order, 0);
+        assert_eq!(cfg.primary_zone_order, 3);
+        assert_eq!(cfg.primary_zone_position, 3);
         assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network, WidgetKind::Weather]);
 
         // Disabling widgets shrinks the insertion point automatically.
-        cfg.primary_zone_enabled = true;
         cfg.set_widget_enabled(WidgetKind::Weather, false);
         cfg.set_widget_enabled(WidgetKind::Network, false);
         cfg.sanitize();

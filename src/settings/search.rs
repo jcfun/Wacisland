@@ -387,7 +387,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::WidgetLyrics,
         "开启歌词与待机显示",
-        "开启后可与其他功能组件一起拖动横线调整灵动岛显示顺序",
+        "开启后在灵动岛显示歌词、待机与媒体内容",
     ),
 ];
 

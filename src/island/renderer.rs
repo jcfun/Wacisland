@@ -2412,6 +2412,11 @@ impl IslandRenderer {
                 crate::widgets::ExpandedTarget::Base => None,
             }
         };
+        // `primary_zone_enabled` is a display switch: in the compact island it
+        // removes the lyric/idle/media zone entirely, leaving only widgets.
+        // Expanded panels (and side mode) are deliberately unaffected.
+        let primary_hidden = !cfg.primary_zone_enabled && !side_mode;
+        let suppress_primary = primary_hidden && morph_t < 0.25;
 
         // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
         let (show_page_prev, show_page_next) = if toast.is_none() && power_banner.is_none() {
@@ -2590,7 +2595,7 @@ impl IslandRenderer {
             .into_iter()
             .flatten()
             .collect();
-        let placement = if show_widgets && !standalone_widgets && morph_t < 0.25 {
+        let placement = if show_widgets && !standalone_widgets && !primary_hidden && morph_t < 0.25 {
             crate::widgets::widget_primary_placement(&widget_anim, &visible_order, primary_order)
         } else {
             crate::widgets::PrimaryZonePlacement::Leftmost
@@ -2671,6 +2676,7 @@ impl IslandRenderer {
         // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle, Toast, or widget card)
         self.layout.art_hit = if toast.is_none()
             && expanded_widget.is_none()
+            && !suppress_primary
             && media.has_session
             && !media.app_id.trim().is_empty()
         {
@@ -3005,7 +3011,7 @@ impl IslandRenderer {
                 renderer.draw_toast_content(dc, cfg, notif, pill);
                 return;
             }
-            if let Some(ref header) = side_header {
+            if let Some(header) = side_header.as_ref().filter(|_| !suppress_primary) {
                 renderer.draw_side_media_header(
                     dc,
                     cfg,
@@ -3034,7 +3040,7 @@ impl IslandRenderer {
                         lyric_alpha,
                     );
                 }
-            } else if let Some(ref header) = header {
+            } else if let Some(header) = header.as_ref().filter(|_| !suppress_primary) {
                 renderer.draw_media_header(
                     dc,
                     cfg,
@@ -3050,7 +3056,7 @@ impl IslandRenderer {
                     prepared_lyric_out.as_ref(),
                     prepared_lyric_in.as_ref(),
                 );
-            } else if let Some(xy) = xiaoyu {
+            } else if let Some(xy) = xiaoyu.filter(|_| !suppress_primary) {
                 // Single continuous Xiaoyu glides & scales seamlessly across compact <-> expanded
                 // inside `paint_content` so Gaussian transition blur wraps it uniformly with zero flash!
                 let xy_alpha = if expanded_widget.is_some() {
@@ -3090,7 +3096,7 @@ impl IslandRenderer {
                 } else {
                     (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t))
                 };
-                if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
+                if !side_mode && !suppress_primary && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
                     let clock_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
                             x: pill.x + (media_pill.x - slide_pill.x),
