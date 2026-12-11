@@ -1437,15 +1437,21 @@ pub fn format_bytes_total(bytes: u64) -> String {
 
 /// Computes exact compact-state hit rectangles for each active widget inside `pill`.
 /// Used for independent hover/click expansion per widget.
-pub fn compute_widget_hit_rects(
+/// Computes widget hit rects. When the strip is split around the primary zone,
+/// widgets right of `split_x` (bitmap space) shift by `primary_w`; `all_left`
+/// means every widget sits before the primary zone.
+pub fn compute_widget_hit_rects_split(
     anim: WidgetAnimFrame,
     pill: Rect,
     standalone_centered: bool,
+    split_x: f32,
+    primary_w: f32,
+    all_left: bool,
 ) -> [(WidgetKind, Rect); WidgetKind::COUNT] {
     let origin_x = if standalone_centered {
         pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
     } else {
-        pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width
+        pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width - primary_w
     };
     let mut out = [
         (WidgetKind::Resource, Rect::default()),
@@ -1459,10 +1465,16 @@ pub fn compute_widget_hit_rects(
     for kind in WidgetKind::ALL {
         let i = kind.index();
         if anim.opacity[i] > 0.35 && anim.slot_w[i] > 8.0 {
+            let bitmap_x = anim.slot_x[i];
+            let extra = if primary_w > 0.0 && !all_left && bitmap_x >= split_x - half_gap {
+                primary_w
+            } else {
+                0.0
+            };
             out[i] = (
                 kind,
                 Rect {
-                    x: (origin_x + anim.slot_x[i] - half_gap).max(pill.x),
+                    x: (origin_x + bitmap_x - half_gap + extra).max(pill.x),
                     y: pill.y,
                     w: anim.slot_w[i] + WIDGET_ITEM_GAP,
                     h: pill.h,
@@ -1742,6 +1754,38 @@ pub struct WidgetAnimFrame {
     pub slot_x: [f32; WidgetKind::COUNT],
     pub slot_w: [f32; WidgetKind::COUNT],
     pub opacity: [f32; WidgetKind::COUNT],
+}
+
+/// Where the primary lyric/idle zone sits relative to the widget strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PrimaryZonePlacement {
+    /// No widgets visible, or primary is leftmost: keep the original layout.
+    Leftmost,
+    /// Primary sits between two widget segments; value is the bitmap-space cut x.
+    Middle(f32),
+    /// Primary sits after all widgets: whole strip shifts left by primary width.
+    Rightmost,
+}
+
+/// Computes how the primary zone is placed among visible widgets.
+pub fn widget_primary_placement(
+    anim: &WidgetAnimFrame,
+    order: &[WidgetKind],
+    leading: usize,
+) -> PrimaryZonePlacement {
+    if leading == 0 || order.is_empty() {
+        return PrimaryZonePlacement::Leftmost;
+    }
+    if leading >= order.len() {
+        return PrimaryZonePlacement::Rightmost;
+    }
+    let first_right = order[leading];
+    let i = first_right.index();
+    if anim.opacity[i] <= 0.01 || anim.slot_w[i] < 4.0 {
+        return PrimaryZonePlacement::Leftmost;
+    }
+    // Cut in the gap just before the first right-side widget (+2 bitmap padding).
+    PrimaryZonePlacement::Middle((2.0 + anim.slot_x[i] - WIDGET_ITEM_GAP * 0.5).max(0.0))
 }
 
 impl Default for WidgetAnimFrame {
@@ -6508,6 +6552,44 @@ impl WidgetRenderer {
 
     /// Blits the pre-rendered 1 Hz widget strip onto the main SwapChain in ONE single
     /// hardware `DrawBitmap` call (~0.0% GPU overhead at 60Hz/280Hz).
+    fn blit_strip_slice(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        bmp: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+        dip_h: f32,
+        src_l: f32,
+        src_r: f32,
+        dst_x: f32,
+        top_y: f32,
+        alpha: f32,
+    ) {
+        if src_r - src_l < 0.5 {
+            return;
+        }
+        let dst = D2D_RECT_F {
+            left: dst_x,
+            top: top_y,
+            right: dst_x + (src_r - src_l),
+            bottom: top_y + dip_h,
+        };
+        let src = D2D_RECT_F {
+            left: src_l,
+            top: 0.0,
+            right: src_r,
+            bottom: dip_h,
+        };
+        unsafe {
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
+                dc,
+                bmp,
+                Some(&dst),
+                alpha.clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+            );
+        }
+    }
+
     pub fn draw_cached_strip(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -6532,28 +6614,45 @@ impl WidgetRenderer {
             pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width - 2.0
         };
         let top_y = pill.y + (pill.h - dip_h) * 0.5;
-        let dst = D2D_RECT_F {
-            left: origin_x,
-            top: top_y,
-            right: origin_x + dip_w,
-            bottom: top_y + dip_h,
-        };
-        let src = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: dip_w,
-            bottom: dip_h,
-        };
-        unsafe {
-            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
-                dc,
-                bmp,
-                Some(&dst),
-                alpha.clamp(0.0, 1.0),
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                Some(&src),
-            );
+        self.blit_strip_slice(dc, bmp, dip_h, 0.0, dip_w, origin_x, top_y, alpha);
+    }
+
+    /// Draw the strip split around the primary zone: left segment ends at `split_x`
+    /// in bitmap space, the primary zone (width `primary_w`) is painted between the
+    /// two segments by the caller, right segment starts after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cached_strip_split(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        pill: Rect,
+        alpha: f32,
+        split_x: f32,
+        primary_w: f32,
+        all_left: bool,
+    ) {
+        if alpha <= 0.01 || pill.w < 24.0 || pill.h < 18.0 {
+            return;
         }
+        let Some(ref bmp) = self.cache_bmp else {
+            return;
+        };
+        let (dip_w, dip_h) = self.cache_dip_size;
+        if dip_w <= 1.0 || dip_h <= 1.0 {
+            return;
+        }
+        // Total strip = leading widgets | primary zone | trailing widgets.
+        // Anchor the whole group so the right edge keeps the usual right padding.
+        let group_w = dip_w + primary_w;
+        let group_x = pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - group_w - 2.0;
+        let top_y = pill.y + (pill.h - dip_h) * 0.5;
+        let cut = if all_left { dip_w } else { split_x.clamp(0.0, dip_w) };
+        // Left widgets: bitmap [0, cut) -> [group_x, group_x + cut)
+        self.blit_strip_slice(dc, bmp, dip_h, 0.0, cut, group_x, top_y, alpha);
+        // Right widgets: bitmap [cut, dip_w) -> after primary zone
+        self.blit_strip_slice(
+            dc, bmp, dip_h, cut, dip_w,
+            group_x + cut + primary_w, top_y, alpha,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7687,6 +7786,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn primary_zone_placement_respects_leading_count() {
+        use crate::config::AppConfig;
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        let order: Vec<WidgetKind> = visible_widgets(&cfg).into_iter().flatten().collect();
+        assert_eq!(order.len(), 3);
+
+        let mut anim = WidgetAnimFrame::default();
+        // Lay out 3 widgets contiguously, 40dp each, 4dp gap.
+        anim.opacity = [1.0; WidgetKind::COUNT];
+        for (idx, kind) in order.iter().enumerate() {
+            anim.slot_x[kind.index()] = (idx as f32) * 44.0;
+            anim.slot_w[kind.index()] = 40.0;
+        }
+
+        assert_eq!(
+            widget_primary_placement(&anim, &order, 0),
+            PrimaryZonePlacement::Leftmost
+        );
+        assert_eq!(
+            widget_primary_placement(&anim, &order, 1),
+            PrimaryZonePlacement::Middle(44.0)
+        );
+        assert_eq!(
+            widget_primary_placement(&anim, &order, 2),
+            PrimaryZonePlacement::Middle(88.0)
+        );
+        assert_eq!(
+            widget_primary_placement(&anim, &order, 3),
+            PrimaryZonePlacement::Rightmost
+        );
+    }
+
+    #[test]
     fn formats_network_speeds_compactly() {
         assert_eq!(format_speed_compact(0.0), "0B");
         assert_eq!(format_speed_compact(512.0), "512B");
@@ -7902,7 +8037,7 @@ mod tests {
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (frame, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, false);
         let pill = Rect { x: 100.0, y: 10.0, w: 500.0, h: 28.0 };
-        let hits = compute_widget_hit_rects(frame, pill, false);
+        let hits = compute_widget_hit_rects_split(frame, pill, false, 0.0, 0.0, false);
 
         // All 3 active widgets must have non-empty hit rects inside pill bounds
         for (_, r) in hits {

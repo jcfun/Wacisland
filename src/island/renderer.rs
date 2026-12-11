@@ -2582,15 +2582,43 @@ impl IslandRenderer {
             && toast.is_none()
             && power_banner.is_none()
             && widget_anim.opacity.iter().any(|&o| o > 0.01);
+
+        // Primary (lyric / idle) zone can be inserted between functional widgets.
+        // `primary_order` = how many visible widgets stay to its left.
+        let primary_order = cfg.primary_zone_order_clamped();
+        let visible_order: Vec<crate::widgets::WidgetKind> = crate::widgets::visible_widgets(cfg)
+            .into_iter()
+            .flatten()
+            .collect();
+        let placement = if show_widgets && !standalone_widgets && morph_t < 0.25 {
+            crate::widgets::widget_primary_placement(&widget_anim, &visible_order, primary_order)
+        } else {
+            crate::widgets::PrimaryZonePlacement::Leftmost
+        };
+
+        // Width reserved for the primary zone while widgets flank both sides.
+        let primary_zone_w = if placement != crate::widgets::PrimaryZonePlacement::Leftmost
+            && widget_anim.ext_width > 0.1
+        {
+            (slide_pill.w - widget_anim.ext_width).max(72.0)
+        } else {
+            0.0
+        };
+        let split_bitmap_x = match placement {
+            crate::widgets::PrimaryZonePlacement::Middle(x) => x,
+            _ => 0.0,
+        };
+        let all_left = placement == crate::widgets::PrimaryZonePlacement::Rightmost;
+
         self.layout.widget_hits = [Rect::default(); crate::widgets::WidgetKind::COUNT];
         if show_widgets && morph_t < 0.25 {
-            for (kind, r) in
-                crate::widgets::compute_widget_hit_rects(widget_anim, pill, standalone_widgets)
-            {
+            for (kind, r) in crate::widgets::compute_widget_hit_rects_split(
+                widget_anim, pill, standalone_widgets, split_bitmap_x, primary_zone_w, all_left,
+            ) {
                 self.layout.widget_hits[kind.index()] = r;
             }
         }
-        let media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
+        let mut media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
             let cw = (slide_pill.w - widget_anim.ext_width).max(72.0);
             Rect {
                 w: lerp(cw, slide_pill.w, morph_t),
@@ -2599,6 +2627,15 @@ impl IslandRenderer {
         } else {
             slide_pill
         };
+        // Place the primary zone between (or after) the widget segments.
+        if primary_zone_w > 0.0 && morph_t < 0.25 {
+            media_pill.x = if all_left {
+                slide_pill.x + crate::widgets::WIDGET_STRIP_LEADING_GAP + widget_anim.content_width
+            } else {
+                slide_pill.x + crate::widgets::WIDGET_STRIP_LEADING_GAP + split_bitmap_x
+            };
+            media_pill.w = primary_zone_w;
+        }
         let suppress_base_for_widget = expanded_widget.is_some() && morph_t > 0.24;
         let header = (media.has_session && !side_mode && !suppress_base_for_widget).then(|| {
             let header_pill = if expanded_widget.is_some() {
@@ -3025,6 +3062,7 @@ impl IslandRenderer {
                     if compact_text_alpha > 0.01 {
                         let xy_pill = if widget_anim.ext_width > 0.1 {
                             Rect {
+                                x: pill.x + (media_pill.x - slide_pill.x),
                                 w: (pill.w - widget_anim.ext_width + IDLE_WIDGET_RIGHT_TRIM).max(60.0),
                                 ..pill
                             }
@@ -3050,6 +3088,7 @@ impl IslandRenderer {
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
                     let clock_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
+                            x: pill.x + (media_pill.x - slide_pill.x),
                             w: (pill.w - widget_anim.ext_width + IDLE_WIDGET_RIGHT_TRIM).max(60.0),
                             ..pill
                         }
@@ -3060,13 +3099,24 @@ impl IslandRenderer {
                 }
             }
             if show_widgets && widget_alpha > 0.01 {
-                renderer.widget_renderer.draw_cached_strip(
-                    dc,
-                    widget_anim,
-                    pill,
-                    standalone_widgets,
-                    widget_alpha,
-                );
+                if primary_zone_w > 0.0 && morph_t < 0.25 {
+                    renderer.widget_renderer.draw_cached_strip_split(
+                        dc,
+                        pill,
+                        widget_alpha,
+                        split_bitmap_x,
+                        primary_zone_w,
+                        all_left,
+                    );
+                } else {
+                    renderer.widget_renderer.draw_cached_strip(
+                        dc,
+                        widget_anim,
+                        pill,
+                        standalone_widgets,
+                        widget_alpha,
+                    );
+                }
             }
             if panel_opacity > 0.01 {
                 if let Some(wkind) = expanded_widget {

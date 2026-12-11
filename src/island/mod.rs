@@ -3108,6 +3108,31 @@ impl IslandWindow {
                 && self.lyric_secondary.is_some(),
         };
 
+        // Primary-zone insertion shift: how far the lyric/idle block moves right
+        // when functional widgets flank both sides.
+        let primary_shift = if !side_mode
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && morph_t < 0.25
+            && widget_anim_frame.ext_width > 0.1
+        {
+            let order: Vec<crate::widgets::WidgetKind> = crate::widgets::visible_widgets(cfg)
+                .into_iter().flatten().collect();
+            match crate::widgets::widget_primary_placement(
+                &widget_anim_frame, &order, cfg.primary_zone_order_clamped(),
+            ) {
+                crate::widgets::PrimaryZonePlacement::Middle(s) => {
+                    crate::widgets::WIDGET_STRIP_LEADING_GAP + s
+                }
+                crate::widgets::PrimaryZonePlacement::Rightmost => {
+                    crate::widgets::WIDGET_STRIP_LEADING_GAP + widget_anim_frame.content_width
+                }
+                crate::widgets::PrimaryZonePlacement::Leftmost => 0.0,
+            }
+        } else {
+            0.0
+        };
+
         let xiaoyu_frame = if !media.has_session
             && self.active_toast.is_none()
             && self.active_banner.is_none()
@@ -3126,7 +3151,7 @@ impl IslandWindow {
             };
             Some(
                 self.xiaoyu
-                    .frame_for_unified_morph(pill.x, pill.y, xy_pill_w, pill.h, xy_morph, side.map(|s| (MINI_SIZE, s == Side::Right))),
+                    .frame_for_unified_morph(pill.x + primary_shift * (1.0 - morph_t), pill.y, xy_pill_w, pill.h, xy_morph, side.map(|s| (MINI_SIZE, s == Side::Right))),
             )
         } else {
             None

@@ -92,6 +92,7 @@ pub enum SettingsTab {
     WidgetClipboard = 8,
     WidgetBattery = 9,
     WidgetCalendar = 10,
+    WidgetLyrics = 11,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -1199,6 +1200,8 @@ pub enum ControlId {
     SelectWeatherCity(usize),
     BtnWidgetOrderPrev(WidgetKind),
     BtnWidgetOrderNext(WidgetKind),
+    BtnPrimaryOrderPrev,
+    BtnPrimaryOrderNext,
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
     BtnUiFontSizeMinus,
@@ -1701,6 +1704,8 @@ impl SettingsWindow {
                     | ControlId::SelectWeatherCity(_)
                     | ControlId::BtnWidgetOrderPrev(_)
                     | ControlId::BtnWidgetOrderNext(_)
+                    | ControlId::BtnPrimaryOrderPrev
+                    | ControlId::BtnPrimaryOrderNext
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::BtnUiFontSizeMinus
@@ -2534,6 +2539,20 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::BtnPrimaryOrderPrev => {
+                if cfg.move_primary_zone_order(-1) {
+                    logger::info("SETTINGS", &format!("Primary zone order -> {}", cfg.primary_zone_order));
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnPrimaryOrderNext => {
+                if cfg.move_primary_zone_order(1) {
+                    logger::info("SETTINGS", &format!("Primary zone order -> {}", cfg.primary_zone_order));
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
@@ -2729,6 +2748,7 @@ impl SettingsWindow {
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
+                SettingsTab::WidgetLyrics => 5 + WidgetKind::COUNT,
             };
             (rank, *index)
         });
@@ -2743,7 +2763,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetLyrics => "歌词与待机" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -2809,6 +2829,33 @@ impl SettingsWindow {
             self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
                 rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
         }
+
+        // Fixed entry pinned below the draggable feature list: the lyrics / idle
+        // zone has its own page in the Feature Zone but is not a widget itself.
+        let pz_tab = SettingsTab::WidgetLyrics;
+        let pz_nr = Rect {
+            x: 8.0,
+            y: sidebar::TOP + WidgetKind::COUNT as f32 * sidebar::STEP,
+            w: 156.0,
+            h: 30.0,
+        };
+        let pz_active = self.active_tab == pz_tab;
+        let pz_hovered = self.hovered == Some(ControlId::Nav(pz_tab));
+        if pz_active {
+            fill_rr(&self.dc, pz_nr, 5.0, theme.active_bg);
+        } else if pz_hovered {
+            fill_rr(&self.dc, pz_nr, 5.0, theme.hover_bg);
+        }
+        if pz_active {
+            fill_rr(&self.dc, Rect { x: pz_nr.x + 1.5, y: pz_nr.y + 7.5, w: 2.5, h: 15.0 },
+                1.25, theme.accent);
+        }
+        self.svg.draw(&self.dc, IconKind::Lyrics, pz_nr.x + 18.0, pz_nr.y + 15.0, 14.0,
+            if pz_active { theme.icon_primary } else { theme.icon_muted }, 1.0);
+        draw_text_s(&self.dc, "歌词与待机", &self.fmt_nav,
+            Rect { x: pz_nr.x + 34.0, y: pz_nr.y, w: pz_nr.w - 40.0, h: pz_nr.h },
+            if pz_active { theme.text_primary } else { theme.text_secondary });
+        self.zones.push(HitZone { id: ControlId::Nav(pz_tab), rect: pz_nr });
     }
 
     /// Rebuilds cached DirectWrite formats when the shared UI font changed at runtime.
@@ -3211,6 +3258,11 @@ impl SettingsWindow {
                 }
                 SettingsTab::WidgetCalendar => {
                     self.render_calendar_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetLyrics => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_lyrics_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -7990,6 +8042,74 @@ impl SettingsWindow {
                 theme.text_primary
             },
         );
+    }
+
+    /// Feature Zone page for the always-present lyrics / idle (primary) zone.
+    /// It deliberately exposes one setting only: where that zone sits inside
+    /// the expanded widget sequence.
+    fn render_lyrics_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc, "歌词与待机", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
+        );
+        draw_text_s(
+            &self.dc, "调整默认歌词与待机区域在灵动岛功能组件中的显示位置", &self.fmt_row_sub,
+            Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
+        );
+
+        let card = Rect { x: cx, y: 56.0, w: cw, h: 48.0 };
+        draw_card(&self.dc, card, theme);
+        let count = cfg.widget_order.len();
+        let pos = cfg.primary_zone_order_clamped();
+        let subtitle = if count == 0 {
+            "开启任意功能组件后，可调整歌词与待机显示在组件列表中的位置".to_string()
+        } else {
+            format!("当前第 {} 项（共 {} 项），用左右箭头调整", pos + 1, count + 1)
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, card, IconKind::Order,
+            "灵动岛显示排序", &subtitle,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 106.0,
+        );
+
+        let next_rect = Rect {
+            x: card.x + card.w - 14.0 - 28.0,
+            y: card.y + (card.h - 24.0) * 0.5,
+            w: 28.0,
+            h: 24.0,
+        };
+        let prev_rect = Rect {
+            x: next_rect.x - 6.0 - 28.0,
+            y: next_rect.y,
+            w: 28.0,
+            h: 24.0,
+        };
+        for (rect, id, icon, enabled) in [
+            (prev_rect, ControlId::BtnPrimaryOrderPrev, IconKind::ChevronLeft, pos > 0),
+            (next_rect, ControlId::BtnPrimaryOrderNext, IconKind::ChevronRight, pos < count),
+        ] {
+            if enabled && rect.y + rect.h > 48.0 && rect.y < SETTINGS_H_DIP - 10.0 {
+                self.zones.push(HitZone { id, rect });
+            }
+            let hovered = enabled && self.hovered == Some(id);
+            fill_rr(
+                &self.dc, rect, 5.0,
+                if hovered { theme.hover_bg } else { theme.pill_bg },
+            );
+            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
+            self.svg.draw(
+                &self.dc, icon,
+                rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, 13.0,
+                if enabled { theme.icon_primary } else { theme.icon_muted },
+                if enabled { 0.95 } else { 0.35 },
+            );
+        }
     }
 
     fn render_widget_order_card(

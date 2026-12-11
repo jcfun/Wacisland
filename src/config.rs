@@ -408,6 +408,9 @@ pub struct AppConfig {
     pub lyric_transition_fallback: LyricTransition,
     // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
     pub widget_order: Vec<WidgetKind>,
+    /// Number of leading widgets drawn before the primary (lyric / idle) zone.
+    /// Clamped to the visible widget count, so 0 = primary leftmost, N = rightmost.
+    pub primary_zone_order: usize,
     /// Settings navigation order, including disabled widgets; independent of island layout.
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
@@ -540,6 +543,7 @@ impl Default for AppConfig {
             lyric_transition: LyricTransition::SlideBlur,
             lyric_transition_fallback: LyricTransition::SlideBlur,
             widget_order: Vec::new(),
+            primary_zone_order: 0,
             sidebar_order: WidgetKind::ALL.to_vec(),
             resource_widget_enabled: false,
             resource_expand_mode: WidgetExpandMode::Expandable,
@@ -805,6 +809,7 @@ impl AppConfig {
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
         self.sync_widget_order();
+        self.clamp_primary_zone_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
         for kind in self.sidebar_order.iter().copied().chain(WidgetKind::ALL) {
             if !order.contains(&kind) { order.push(kind); }
@@ -868,6 +873,35 @@ impl AppConfig {
             .iter()
             .position(|&w| w == kind)
             .map(|idx| (idx + 1, total))
+    }
+
+    /// Number of widgets currently drawn before the primary lyric/idle zone.
+    pub fn primary_zone_order_clamped(&self) -> usize {
+        self.primary_zone_order.min(self.widget_order.len())
+    }
+
+    pub fn clamp_primary_zone_order(&mut self) {
+        self.primary_zone_order = self.primary_zone_order_clamped();
+    }
+
+    /// Moves the primary lyric/idle zone one slot left (`delta < 0`) or right (`delta > 0`).
+    pub fn move_primary_zone_order(&mut self, delta: i32) -> bool {
+        self.clamp_primary_zone_order();
+        let total = self.widget_order.len();
+        let cur = self.primary_zone_order;
+        let next = if delta < 0 {
+            cur.checked_sub(1)
+        } else if delta > 0 && cur < total {
+            Some(cur + 1)
+        } else {
+            None
+        };
+        if let Some(n) = next {
+            self.primary_zone_order = n;
+            true
+        } else {
+            false
+        }
     }
 
     /// Moves an enabled widget left (`delta < 0`) or right (`delta > 0`) in `widget_order`.
@@ -1252,6 +1286,29 @@ mod tests {
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
         parsed.set_widget_enabled(WidgetKind::Resource, true);
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+    }
+
+    #[test]
+    fn primary_zone_order_moves_and_clamps_to_widget_count() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.primary_zone_order, 0);
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        assert!(cfg.move_primary_zone_order(1));
+        assert_eq!(cfg.primary_zone_order, 1);
+        assert!(cfg.move_primary_zone_order(1));
+        assert!(cfg.move_primary_zone_order(1));
+        assert_eq!(cfg.primary_zone_order, 3);
+        assert!(!cfg.move_primary_zone_order(1));
+        assert!(cfg.move_primary_zone_order(-1));
+        assert_eq!(cfg.primary_zone_order, 2);
+
+        // Disabling widgets shrinks the clamp bound automatically.
+        cfg.set_widget_enabled(WidgetKind::Weather, false);
+        cfg.set_widget_enabled(WidgetKind::Network, false);
+        cfg.sanitize();
+        assert_eq!(cfg.primary_zone_order, 1);
     }
 
     #[test]

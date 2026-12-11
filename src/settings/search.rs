@@ -394,6 +394,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "快速新增、重复与管理本地日程",
     ),
     (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetLyrics,
+        "组件排序",
+        "歌词与待机区在灵动岛功能组件中的显示位置",
+    ),
 ];
 
 /// Visibility means rendered on the page, including rows reached by scrolling.
