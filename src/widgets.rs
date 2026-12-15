@@ -97,12 +97,6 @@ impl WidgetKind {
         Self::Clipboard,
     ];
 
-    #[allow(dead_code)]
-    #[inline]
-    pub const fn is_relay_section(self) -> bool {
-        matches!(self, Self::FileRelay | Self::Clipboard)
-    }
-
     #[inline]
     pub const fn index(self) -> usize {
         match self {

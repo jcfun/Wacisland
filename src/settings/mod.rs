@@ -88,6 +88,23 @@ const RAIL_INSET: f32 = 12.0;
 const RAIL_W: f32 = 168.0;
 const RAIL_ITEM_X: f32 = RAIL_INSET + 8.0;
 const RAIL_ITEM_W: f32 = RAIL_W - 16.0;
+
+// The two rail sections ("Wacisland" and "功能区") share one geometry so their
+// headers, gaps and rows look identical. The former "中转站" section was merged
+// into the single draggable Feature Zone list, so it has no header of its own.
+const RAIL_HEADER_X: f32 = RAIL_INSET + 12.0;
+const RAIL_HEADER_W: f32 = RAIL_W - 24.0;
+const RAIL_HEADER_H: f32 = 14.0;
+/// Gap from a section header's top to its first child row's top.
+const RAIL_HEADER_TO_ITEM: f32 = 18.0;
+/// Gap from the previous block's bottom to the next section header's top.
+const RAIL_SECTION_GAP: f32 = 14.0;
+/// Shared label inset for every rail row (nav and Feature Zone alike).
+const RAIL_ROW_RIGHT_PAD: f32 = 40.0;
+const WACISLAND_HEADER_Y: f32 = 120.0;
+const NAV_TOP: f32 = WACISLAND_HEADER_Y + RAIL_HEADER_TO_ITEM;
+const NAV_STEP: f32 = 32.0;
+const FEATURE_HEADER_Y: f32 = NAV_TOP + 4.0 * NAV_STEP + sidebar::ROW_H + RAIL_SECTION_GAP;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 pub const SETTINGS_SIDEBAR_TIMER_ID: usize = 11;
 
@@ -3252,6 +3269,17 @@ impl SettingsWindow {
         unsafe { self.dc.PopAxisAlignedClip(); }
     }
 
+    /// Both rail section headers share the exact same position, size, font and color.
+    fn draw_section_header(&self, label: &str, y: f32, theme: Theme) {
+        draw_text_s(
+            &self.dc,
+            label,
+            &self.fmt_row_sub,
+            Rect { x: RAIL_HEADER_X, y, w: RAIL_HEADER_W, h: RAIL_HEADER_H },
+            theme.text_muted,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_nav_row(
         &mut self,
@@ -3314,7 +3342,7 @@ impl SettingsWindow {
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
                 || self.hovered == Some(ControlId::SidebarGrip(item));
-            self.draw_nav_row(nr, tab, icon, label, active || lift > 0.0, hovered, 26.0, theme);
+            self.draw_nav_row(nr, tab, icon, label, active || lift > 0.0, hovered, RAIL_ROW_RIGHT_PAD, theme);
             if lift > 0.0 {
                 stroke_rr(&self.dc, nr, 6.0, 2.5,
                     windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
@@ -3489,7 +3517,7 @@ impl SettingsWindow {
             fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
             draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 120.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            self.draw_section_header("Wacisland", WACISLAND_HEADER_Y, theme);
 
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
@@ -3499,17 +3527,14 @@ impl SettingsWindow {
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
-            let nav_top = 138.0;
-            let nav_step = 32.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
-                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: sidebar::ROW_H };
+                let nr = Rect { x: RAIL_ITEM_X, y: NAV_TOP + (i as f32) * NAV_STEP, w: RAIL_ITEM_W, h: sidebar::ROW_H };
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
-                self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 40.0, theme);
+                self.draw_nav_row(nr, *tab, *icon, label, active, hovered, RAIL_ROW_RIGHT_PAD, theme);
             }
 
-            draw_text_s(&self.dc, "中转站", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: sidebar::RELAY_HEADER_Y, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
-            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: sidebar::FEATURE_HEADER_Y, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            self.draw_section_header("功能区", FEATURE_HEADER_Y, theme);
 
             self.render_sidebar_features(theme);
 

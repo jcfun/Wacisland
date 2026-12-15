@@ -2,12 +2,13 @@
 //!
 //! The custom build keeps a single Feature Zone list (including the synthetic
 //! `Primary` / "歌词与待机" row) so it can be dragged to any position, while
-//! absorbing upstream's grip-bar fade animation.
+//! absorbing upstream's grip-bar fade animation. Relay items (文件/剪贴板) live
+//! in this same list: the separate "中转站" section was removed.
 use crate::widgets::FeatureItem;
 
-pub(super) const RELAY_HEADER_Y: f32 = 308.0;
-pub(super) const FEATURE_HEADER_Y: f32 = 400.0;
-pub(super) const TOP: f32 = 311.0;
+/// First row starts at the same offset below the "功能区" header that the
+/// "Wacisland" section uses below its own header.
+pub(super) const TOP: f32 = super::FEATURE_HEADER_Y + super::RAIL_HEADER_TO_ITEM;
 pub(super) const STEP: f32 = 33.0;
 pub(super) const ROW_H: f32 = 30.0;
 const COUNT: usize = FeatureItem::COUNT;
