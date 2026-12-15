@@ -3191,15 +3191,15 @@ impl IslandWindow {
             return;
         }
         // Shared geometry for the renderer, input region and desktop backdrop.
-        // Only cushion undershoot when shrinking from a larger width; NEVER teleport when growing!
+        // Cushion BOTH directions so the pill's centering shift stays bounded:
+        // shrinking clips the undershoot, growing clips the overshoot. The
+        // renderer uses this residual error to pin the album cover to its final
+        // lane, so neither direction produces a second sideways jump.
+        let rebound_room = if side_media_expanded { 1.5 } else { 5.0 };
         let w = if self.width_approaching_from_above {
-            soften_undershoot(
-                self.width_spring.value,
-                target_w,
-                if side_media_expanded { 1.5 } else { 5.0 },
-            )
+            soften_undershoot(self.width_spring.value, target_w, rebound_room)
         } else {
-            self.width_spring.value
+            soften_overshoot(self.width_spring.value, target_w, rebound_room)
         }
         .clamp(
             if side_mode { MINI_SIZE } else { 72.0 },
@@ -3400,6 +3400,7 @@ impl IslandWindow {
             corner_r,
             morph_t,
             widget_base_w,
+            target_w,
             self.widget_monitor.snapshot(),
             widget_anim_frame,
             compact_widgets_only,
@@ -3606,6 +3607,16 @@ pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
     rest - distance / (1.0 + distance / room)
 }
 
+/// Symmetric counterpart of `soften_undershoot` for growth: caps the overshoot
+/// at `room` dp so a widening island cannot drag the cover past its final lane.
+pub(super) fn soften_overshoot(value: f32, rest: f32, room: f32) -> f32 {
+    let distance = (value - rest).max(0.0);
+    if distance == 0.0 {
+        return value;
+    }
+    rest + distance / (1.0 + distance / room)
+}
+
 fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
     if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
         // The legacy HWND material paints the entire region, so keep its envelope tight.
@@ -3798,6 +3809,18 @@ mod pager_tests {
             source_app: app_id.into(),
             ..MediaSnapshot::default()
         }
+    }
+
+    #[test]
+    fn soften_overshoot_caps_growth_rebound_symmetrically() {
+        assert_eq!(super::soften_overshoot(100.0, 120.0, 5.0), 100.0);
+        assert_eq!(super::soften_overshoot(120.0, 120.0, 5.0), 120.0);
+        let capped = super::soften_overshoot(200.0, 120.0, 5.0);
+        assert!(capped > 120.0 && capped < 125.0, "capped={capped}");
+        assert!((capped - 124.70588).abs() < 0.001);
+        // Mirror of the shrinking side: both stay inside the same 5dp envelope.
+        let shrunk = super::soften_undershoot(40.0, 120.0, 5.0);
+        assert!((shrunk + capped - 240.0).abs() < 0.001);
     }
 
     #[test]

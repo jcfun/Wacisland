@@ -695,17 +695,25 @@ impl MediaHeader {
     fn new(
         pill: Rect,
         compact_width: f32,
+        pill_target_w: f32,
         expanded_width: f32,
         show_visualizer: bool,
         has_metadata: bool,
     ) -> Self {
         // Keep the compact layout fixed around the spring's final crossing (above 36dp dual-line height).
         let t = smoothstep(38.0, 142.0, pill.h);
-        // Only apply gentle rebound inset on small collapse undershoots (<= 6dp),
-        // never on large compact-to-compact lyric width changes.
-        let undershoot = compact_width - pill.w;
-        let inset = if undershoot > 0.0 && undershoot <= 6.0 {
-            undershoot * 0.5 * (1.0 - t)
+        // Once the width spring crosses its target, cancel the centering shift
+        // so the cover never makes a second sideways jump while the rebound
+        // settles. Both directions are handled symmetrically; the `abs() <= 6`
+        // guard keeps the compensation off during the large mid-flight gap
+        // (where the cover must simply follow the pill) and is never reached in
+        // normal operation because the shell's rebound is capped at 5dp.
+        // Crucially this uses the pill's target width, NOT `compact_width`:
+        // with functional widgets the latter is only the primary-zone lane
+        // width (widget_base_w), while pill.w is the whole island width.
+        let residual = pill_target_w - pill.w;
+        let inset = if residual.abs() <= 6.0 {
+            residual * 0.5 * (1.0 - t)
         } else {
             0.0
         };
@@ -796,7 +804,7 @@ mod tests {
         side_media_width, square_crop, transition_blur_sigma, IslandLayout, MediaHeader, Rect,
         Side, SideMediaHeader, MINI_MEDIA_H, MINI_SIZE, SIDE_ITEM_INSET, SIDE_ROW_H,
     };
-    use crate::island::soften_undershoot;
+    use crate::island::{soften_overshoot, soften_undershoot};
     use crate::physics::Spring;
     use crate::smtc::MediaSnapshot;
 
@@ -902,6 +910,7 @@ mod tests {
                             h: 28.0,
                         },
                         compact,
+                        compact.min(326.0),
                         326.0,
                         visualizer,
                         true,
@@ -910,7 +919,12 @@ mod tests {
                     for _ in 0..fps {
                         width.update(dt, 0.05);
                         height.update(dt, 0.05);
-                        let w = soften_undershoot(width.value, compact.min(326.0), 5.0);
+                        let target = compact.min(326.0);
+                        let w = if width.value > target {
+                            soften_undershoot(width.value, target, 5.0)
+                        } else {
+                            soften_overshoot(width.value, target, 5.0)
+                        };
                         let h = soften_undershoot(height.value, 28.0, 3.0);
                         let header = MediaHeader::new(
                             Rect {
@@ -920,11 +934,18 @@ mod tests {
                                 h,
                             },
                             compact,
+                            target,
                             326.0,
                             visualizer,
                             true,
                         );
-                        if height.value <= 28.0 && compact <= 326.0 {
+                        // Mid-flight the lane necessarily follows the pill; once
+                        // the spring is inside the rebound envelope the inset
+                        // pins it to the settled width again.
+                        if height.value <= 28.0
+                            && compact <= 326.0
+                            && (w - compact.min(326.0)).abs() <= 6.0
+                        {
                             assert!((header.title.w - settled.title.w).abs() < 0.001);
                         }
                         // Expanded title layout lane stays strictly invariant to pill.w spring bounce
@@ -934,6 +955,66 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn album_cover_stays_pinned_when_lyric_width_spring_rebounds() {
+        const CANVAS: f32 = 760.0;
+        // (start, target, widget strip width). The last two cases matter: with
+        // functional widgets the header lane differs from the island's target
+        // width, and the old inset used the lane as if it were the shell target.
+        for (start, target, widget_ext) in [
+            (240.0, 120.0, 0.0),
+            (120.0, 240.0, 0.0),
+            (240.0, 120.0, 60.0),
+            (120.0, 240.0, 60.0),
+        ] {
+            let mut width = Spring::new(start, 290.0, 0.34);
+            width.set_target(target);
+            let lane_w = target - widget_ext;
+            let expected_x = (CANVAS - target) * 0.5 + 6.0;
+            let mut prev_x: Option<f32> = None;
+            for frame in 0..240 {
+                width.update(1.0 / 120.0, 0.05);
+                let w = if start > target {
+                    soften_undershoot(width.value, target, 5.0)
+                } else {
+                    soften_overshoot(width.value, target, 5.0)
+                };
+                let pill = Rect {
+                    x: (CANVAS - w) * 0.5,
+                    y: 10.0,
+                    w,
+                    h: 28.0,
+                };
+                let header = MediaHeader::new(pill, lane_w, target, 326.0, true, true);
+                // No second sideways move: the cover travels in one direction
+                // only, then settles exactly on its final lane.
+                if let Some(prev) = prev_x {
+                    if start > target {
+                        assert!(
+                            header.art.x >= prev - 0.01,
+                            "cover jumped back at frame {frame}: start={start} target={target} ext={widget_ext} {} -> {}",
+                            prev, header.art.x
+                        );
+                    } else {
+                        assert!(
+                            header.art.x <= prev + 0.01,
+                            "cover jumped back at frame {frame}: start={start} target={target} ext={widget_ext} {} -> {}",
+                            prev, header.art.x
+                        );
+                    }
+                }
+                prev_x = Some(header.art.x);
+                assert!(header.art.x >= pill.x - 0.01);
+                assert!(header.art.x + header.art.w <= pill.x + pill.w + 0.01);
+            }
+            assert!(
+                (prev_x.unwrap() - expected_x).abs() < 0.01,
+                "start={start} target={target} ext={widget_ext} final={} expected={expected_x}",
+                prev_x.unwrap()
+            );
         }
     }
 
@@ -2362,6 +2443,7 @@ impl IslandRenderer {
         corner_r: f32,
         morph_t: f32,
         compact_width: f32,
+        pill_target_w: f32,
         widget_snapshot: &crate::widgets::WidgetSnapshot,
         widget_anim: crate::widgets::WidgetAnimFrame,
         standalone_widgets: bool,
@@ -2674,6 +2756,7 @@ impl IslandRenderer {
             MediaHeader::new(
                 header_pill,
                 compact_width,
+                pill_target_w,
                 cfg.expanded_width,
                 cfg.show_visualizer,
                 !metadata.is_empty(),
