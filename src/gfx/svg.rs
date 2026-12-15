@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum IconKind {
     Search,
     Play,
