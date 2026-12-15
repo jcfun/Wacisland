@@ -1,24 +1,25 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::ffi::{CStr, CString};
+use std::io::Read;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::core::{Interface, VARIANT};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Media::Audio::{
-    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
-    CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+    waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
-    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -43,10 +44,11 @@ use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, PostMessageW, PrivateExtractIconsW, SetForegroundWindow, ShowWindow,
-    GWL_EXSTYLE, GW_OWNER, HICON, SW_RESTORE, SW_SHOWNORMAL, WM_APP, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, EnumWindows, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PrivateExtractIconsW,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, HICON, SW_RESTORE,
+    SW_SHOWNORMAL, WM_APP, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::ToastSound;
@@ -55,10 +57,6 @@ use crate::logger;
 
 pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
 
-// Windows x64 `ShellExecuteW` / `IApplicationActivationManager` / `UIAutomationCore` call
-// chains inside shell32/windows.storage/combase routinely exceed 256 KB of stack and trigger
-// `0xC00000FD` (`STATUS_STACK_OVERFLOW`). Reserve 2 MiB (committed lazily 4 KB at a time on
-// Windows and released immediately when this one-shot thread exits -> zero steady-state RAM).
 const ACTIVATE_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 static AUMID_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -102,7 +100,6 @@ impl Drop for AtomicFlagGuard {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ToastNotification {
     pub id: u64,
     pub aumid: String,
@@ -115,7 +112,6 @@ pub struct ToastNotification {
     pub avatar: Option<Arc<AlbumArt>>,
     pub avatar_circle: bool,
     pub app_icon: Option<Arc<AlbumArt>>,
-    pub received_at: Instant,
 }
 
 pub struct ToastController {
@@ -165,6 +161,159 @@ impl ToastController {
     pub fn take_latest(&self) -> Option<ToastNotification> {
         self.latest.lock().ok().and_then(|mut g| g.take())
     }
+
+    pub fn on_shell_flash(&self, hwnd: HWND) {
+        if !self.enabled.load(Ordering::Relaxed) || hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if wechat_exe_for_hwnd(GetForegroundWindow()).is_some() {
+                return;
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                return;
+            }
+            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
+                return;
+            }
+        }
+        let Some(exe) = wechat_exe_for_hwnd(hwnd) else { return };
+        emit_wechat_toast(&self.latest, &self.notify_hwnd, exe);
+    }
+}
+
+const WECHAT_AUMID: &str = "wacisland:wechat";
+const WECHAT_ICON_PNG: &[u8] = include_bytes!("../assets/wechat_icon.png");
+
+static LAST_WECHAT_TOAST_MS: AtomicU64 = AtomicU64::new(0);
+static WECHAT_TOAST_SEQ: AtomicU64 = AtomicU64::new(0x7000_0000_0000_0001);
+
+fn monotonic_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn is_wechat_exe_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("WeChat.exe") || n.eq_ignore_ascii_case("Weixin.exe"))
+}
+
+fn query_pid_exe(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 { return None; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn wechat_exe_for_hwnd(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    let exe = query_pid_exe(pid)?;
+    is_wechat_exe_path(&exe).then_some(exe)
+}
+
+fn emit_wechat_toast(
+    latest: &Arc<Mutex<Option<ToastNotification>>>,
+    notify_hwnd: &Arc<Mutex<isize>>,
+    exe_path: String,
+) {
+    let now = monotonic_ms();
+    let prev = LAST_WECHAT_TOAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 2500 {
+        return;
+    }
+    LAST_WECHAT_TOAST_MS.store(now, Ordering::Relaxed);
+    let avatar = AlbumArt::decode_toast_icon(WECHAT_ICON_PNG).ok().map(Arc::new);
+    let notif = ToastNotification {
+        id: WECHAT_TOAST_SEQ.fetch_add(1, Ordering::Relaxed),
+        aumid: WECHAT_AUMID.to_string(),
+        launch: exe_path,
+        activation_type: String::new(),
+        app_name: "微信".to_string(),
+        title: "微信".to_string(),
+        body: "收到新消息".to_string(),
+        time_label: current_hhmm(),
+        avatar,
+        avatar_circle: true,
+        app_icon: None,
+    };
+    if let Ok(mut guard) = latest.lock() {
+        *guard = Some(notif);
+    }
+    post_toast_notify(notify_hwnd);
+    logger::info("TOAST", "WeChat new-message alert dispatched");
+}
+
+fn poll_wechat_audio_active() -> Option<String> {
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let sessions = mgr.GetSessionEnumerator().ok()?;
+        let count = sessions.GetCount().ok()?;
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+            if ctrl.GetState().ok() != Some(AudioSessionStateActive) { continue; }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+            if let Some(exe) = query_pid_exe(pid) {
+                if is_wechat_exe_path(&exe) {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn activate_wechat_window(exe_path: &str) {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let mut found: HWND = HWND::default();
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        if wechat_exe_for_hwnd(hwnd).is_some() {
+            *(lparam.0 as *mut HWND) = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found as *mut HWND as isize));
+    if !found.0.is_null() {
+        if IsIconic(found).as_bool() {
+            let _ = ShowWindow(found, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(found, SW_SHOWNORMAL);
+        }
+        let _ = BringWindowToTop(found);
+        let _ = SetForegroundWindow(found);
+        return;
+    }
+    if !exe_path.is_empty() && Path::new(exe_path).is_file() {
+        let wide = windows::core::HSTRING::from(exe_path);
+        let _ = ShellExecuteW(None, windows::core::w!("open"), &wide, None, None, SW_SHOWNORMAL);
+    }
 }
 
 impl Drop for ToastController {
@@ -196,7 +345,6 @@ fn post_toast_notify(notify_hwnd: &Arc<Mutex<isize>>) {
     }
 }
 
-// Dynamic loader for Windows' built-in System32\winsqlite3.dll (0 KB binary overhead)
 type Sqlite3OpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type Sqlite3Close = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Sqlite3PrepareV2 = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
@@ -269,7 +417,6 @@ impl WinSqlite {
 
     unsafe fn apply_low_memory_pragmas(&self, db: *mut c_void) {
         if let Some(exec) = self.exec {
-            // Cap SQLite page cache to 64 KB (instead of 2 MB default) and disable mmap.
             let _ = exec(
                 db,
                 b"PRAGMA cache_size=-64;PRAGMA mmap_size=0;\0".as_ptr().cast(),
@@ -456,7 +603,6 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
-/// Extracts `<toast launch="..." activationType="...">`, `<text>`, and sender avatar from Toast XML.
 fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool, String, String) {
     let mut launch = String::new();
     let mut activation_type = String::new();
@@ -524,7 +670,6 @@ fn normalize_local_image_path(uri: &str) -> Option<PathBuf> {
         .strip_prefix("file:///")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    // Basic percent-decoding for spaces (%20) and forward slashes
     let decoded = stripped.replace("%20", " ").replace('/', "\\");
     let path = PathBuf::from(decoded);
     path.is_file().then_some(path)
@@ -567,8 +712,6 @@ fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
     }
 }
 
-/// Resolves a UWP/MSIX PackageFamilyName to its install directory using kernel32's
-/// `GetPackagesByPackageFamily` + `GetPackagePathByFullName` (0 extra DLLs loaded).
 fn resolve_package_install_dir(package_family_name: &str) -> Option<PathBuf> {
     type GetPackagesByFamilyFn = unsafe extern "system" fn(
         *const u16,
@@ -647,7 +790,6 @@ fn resolve_package_install_dir(package_family_name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Finds the best matching scaled PNG/ICO asset for an AppxManifest relative logo path.
 fn resolve_scaled_asset(install_dir: &Path, rel_logo: &str) -> Option<PathBuf> {
     let rel_clean = rel_logo.trim().replace('/', "\\");
     let rel_path = Path::new(&rel_clean);
@@ -700,7 +842,6 @@ fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
     let manifest_path = install_dir.join("AppxManifest.xml");
     let manifest = std::fs::read_to_string(&manifest_path).ok()?;
 
-    // Prefer VisualElements Square44x44Logo inside matching <Application Id="...">
     let mut logo_rel: Option<String> = None;
     let id_needle = format!("Id=\"{}\"", app_id);
     if let Some(pos) = manifest.find(&id_needle) {
@@ -734,12 +875,6 @@ fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
     AlbumArt::decode_toast_icon(&bytes).ok().map(Arc::new)
 }
 
-/// Resolves an application's real icon by AUMID / IconUri WITHOUT loading Windows Shell
-/// `shell:AppsFolder` (`Windows.UI.Xaml.dll` / `StartTileData.dll` / `StateRepository`):
-/// 1. Direct local image file in `IconUri` (decoded via WIC)
-/// 2. Direct `.exe` / `.ico` path (via lightweight `user32!PrivateExtractIconsW`)
-/// 3. UWP/MSIX `PackageFamilyName!AppId` (via `kernel32!GetPackagesByPackageFamily` + `AppxManifest.xml`)
-/// 4. Win32 `App Paths\<name>.exe` registry fallback (via `PrivateExtractIconsW`)
 pub fn extract_app_icon_by_aumid(aumid: &str, icon_uri: Option<&str>) -> Option<Arc<AlbumArt>> {
     if let Some(uri) = icon_uri {
         if let Some(art) = decode_local_image(uri) {
@@ -870,7 +1005,6 @@ fn toast_worker_loop(
     };
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
 
-    // Wait until toast monitoring is enabled before loading winsqlite3.dll (~1.1 MB).
     while !stop.load(Ordering::Relaxed) && !enabled.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(800));
     }
@@ -888,6 +1022,7 @@ fn toast_worker_loop(
     let mut last_id = sqlite.query_max_id(&db_path).unwrap_or(0);
     let mut last_db_stamp = file_stamp(&db_path);
     let mut last_wal_stamp = file_stamp(&wal_path);
+    let mut wechat_audio_was_active = false;
     logger::info("TOAST", &format!("wpndatabase.db listener active (baseline Id={})", last_id));
 
     while !stop.load(Ordering::Relaxed) {
@@ -951,6 +1086,10 @@ fn toast_worker_loop(
                     ),
                 );
 
+                let lower_id = row.primary_id.to_ascii_lowercase();
+                if lower_id.contains("wechat") || lower_id.contains("weixin") {
+                    LAST_WECHAT_TOAST_MS.store(monotonic_ms(), Ordering::Relaxed);
+                }
                 let notif = ToastNotification {
                     id: row.id as u64,
                     aumid: row.primary_id,
@@ -963,13 +1102,23 @@ fn toast_worker_loop(
                     avatar,
                     avatar_circle,
                     app_icon,
-                    received_at: Instant::now(),
                 };
                 if let Ok(mut guard) = latest.lock() {
                     *guard = Some(notif);
                 }
                 post_toast_notify(&notify_hwnd);
             }
+        }
+
+        if let Some(exe) = poll_wechat_audio_active() {
+            if !wechat_audio_was_active {
+                wechat_audio_was_active = true;
+                if wechat_exe_for_hwnd(unsafe { GetForegroundWindow() }).is_none() {
+                    emit_wechat_toast(&latest, &notify_hwnd, exe);
+                }
+            }
+        } else {
+            wechat_audio_was_active = false;
         }
 
         thread::sleep(Duration::from_millis(300));
@@ -992,11 +1141,126 @@ fn looks_like_protocol_uri(s: &str) -> bool {
         || lower.starts_with("tel:")
 }
 
-/// Activates the source app / target page when the user clicks a Toast notification on the island.
-/// Priority:
-/// 1. Protocol URI (`activationType="protocol"` or URI scheme in `launch`, e.g. `ntqq-notification://...`)
-/// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
-/// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
+#[repr(C)]
+struct NotificationUserInputData { key: PCWSTR, value: PCWSTR }
+
+#[windows::core::interface("53E31837-6600-4A81-9395-75CFFE746F94")]
+unsafe trait INotificationActivationCallback: windows::core::IUnknown {
+    fn activate(&self, aumid: PCWSTR, args: PCWSTR, data: *const NotificationUserInputData, count: u32) -> HRESULT;
+}
+
+const APPUSERMODEL_PROPSTORE_MAGIC: [u8; 20] = [
+    0x31, 0x53, 0x50, 0x53, 0x55, 0x28, 0x4C, 0x9F, 0x79, 0x9F,
+    0x39, 0x4B, 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3,
+];
+
+fn parse_guid_str(raw: &str) -> Option<GUID> {
+    let s = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let b = s.as_bytes();
+    if b.len() != 36 || !s.is_ascii() || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' { return None; }
+    let mut d4 = [0u8; 8];
+    d4[0..2].copy_from_slice(&u16::from_str_radix(&s[19..23], 16).ok()?.to_be_bytes());
+    d4[2..8].copy_from_slice(&u64::from_str_radix(&s[24..36], 16).ok()?.to_be_bytes()[2..8]);
+    let g = GUID::from_values(u32::from_str_radix(&s[0..8], 16).ok()?, u16::from_str_radix(&s[9..13], 16).ok()?, u16::from_str_radix(&s[14..18], 16).ok()?, d4);
+    (g != GUID::zeroed()).then_some(g)
+}
+
+fn utf16le_eq_aumid(raw: &[u8], target: &str) -> bool {
+    let norm = |c: u16| match c { 92 => 47, 65..=90 => c + 32, _ => c };
+    raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).map(norm)
+        .eq(target.trim().encode_utf16().map(norm))
+}
+
+fn parse_lnk_toast_activator(buf: &[u8], target_aumid: &str) -> Option<GUID> {
+    if buf.len() < 76 || buf[0..4] != [0x4C, 0x00, 0x00, 0x00] { return None; }
+    let u32_le = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let mut from = 4usize;
+    while let Some(rel) = buf[from..].windows(20).position(|w| w == APPUSERMODEL_PROPSTORE_MAGIC) {
+        let pos = from + rel;
+        let end = (pos - 4).saturating_add(u32_le(&buf[pos - 4..pos]) as usize).min(buf.len());
+        let (mut cur, mut matched, mut clsid) = (pos + 20, false, None);
+        while cur + 13 <= end {
+            let sz = u32_le(&buf[cur..cur + 4]) as usize;
+            if sz < 13 || cur + sz > end { break; }
+            let (pid, vt, val) = (u32_le(&buf[cur + 4..cur + 8]), u16::from_le_bytes([buf[cur + 9], buf[cur + 10]]), &buf[cur + 13..cur + sz]);
+            if pid == 5 && vt == 31 && val.len() >= 4 {
+                let n = (u32_le(&val[0..4]) as usize).saturating_mul(2);
+                matched = val.len() >= 4 + n && utf16le_eq_aumid(&val[4..4 + n], target_aumid);
+            } else if pid == 26 && vt == 72 && val.len() >= 16 {
+                let g = GUID::from_values(u32_le(&val[0..4]), u16::from_le_bytes([val[4], val[5]]), u16::from_le_bytes([val[6], val[7]]), val[8..16].try_into().ok()?);
+                if g != GUID::zeroed() { clsid = Some(g); }
+            } else if pid == 26 && vt == 31 && val.len() >= 4 {
+                let (mut ascii, mut len) = ([0u8; 40], 0);
+                for c in val[4..].chunks_exact(2).take(40) {
+                    let u = u16::from_le_bytes([c[0], c[1]]);
+                    if u == 0 || u > 127 { break; }
+                    ascii[len] = u as u8; len += 1;
+                }
+                clsid = std::str::from_utf8(&ascii[..len]).ok().and_then(parse_guid_str);
+            }
+            cur += sz;
+        }
+        if matched && clsid.is_some() { return clsid; }
+        from = pos + 20;
+    }
+    None
+}
+
+fn scan_start_menu_dir(dir: &Path, aumid: &str, buf: &mut [u8; 8192], depth: u8) -> Option<GUID> {
+    if depth == 0 { return None; }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() { continue; }
+        let path = entry.path();
+        if ft.is_dir() {
+            if let Some(g) = scan_start_menu_dir(&path, aumid, buf, depth - 1) { return Some(g); }
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            let Ok(mut f) = std::fs::File::open(&path) else { continue };
+            let mut n = 0;
+            while n < buf.len() { match f.read(&mut buf[n..]) { Ok(0) | Err(_) => break, Ok(k) => n += k } }
+            if let Some(g) = parse_lnk_toast_activator(&buf[..n], aumid) { return Some(g); }
+        }
+    }
+    None
+}
+
+fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
+    let t = aumid.trim();
+    if t.is_empty() { return None; }
+    let alt = t.contains('\\').then(|| t.replace('\\', "/"));
+    for cand in std::iter::once(t).chain(alt.as_deref()) {
+        let key = format!("Software\\Classes\\AppUserModelId\\{}", cand);
+        let raw = read_registry_string(HKEY_CURRENT_USER, &key, "CustomActivator")
+            .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &key, "CustomActivator"));
+        if let Some(g) = raw.as_deref().and_then(parse_guid_str) { return Some(g); }
+    }
+    let mut buf = [0u8; 8192];
+    ["APPDATA", "ProgramData"].into_iter().find_map(|k| {
+        let dir = PathBuf::from(std::env::var(k).ok()?).join("Microsoft\\Windows\\Start Menu\\Programs");
+        dir.is_dir().then(|| scan_start_menu_dir(&dir, t, &mut buf, 4)).flatten()
+    })
+}
+
+#[inline]
+fn should_try_custom_activator(aumid: &str, launch: &str, act_type: &str) -> bool {
+    !aumid.is_empty() && !launch.is_empty() && !act_type.eq_ignore_ascii_case("system")
+}
+
+unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> bool {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let Ok(cb) = CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) else { return false };
+    let (aumid_w, args_w) = (windows::core::HSTRING::from(aumid), windows::core::HSTRING::from(launch));
+    let empty = NotificationUserInputData { key: PCWSTR::null(), value: PCWSTR::null() };
+    let hr = cb.activate(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), &empty, 0);
+    if hr.is_ok() {
+        logger::info("TOAST", &format!("Activated CustomActivator {:?} for '{}'", clsid, app_name));
+        true
+    } else {
+        logger::warn("TOAST", &format!("CustomActivator failed for '{}' ({:?}): 0x{:08X}", app_name, clsid, hr.0 as u32));
+        false
+    }
+}
+
 pub fn activate_toast(notif: &ToastNotification) {
     logger::info(
         "TOAST",
@@ -1013,7 +1277,6 @@ pub fn activate_toast(notif: &ToastNotification) {
     );
 }
 
-/// 同步執行 AUMID / 協議激活，確保 COM 介面（`mgr`）必在 `ComGuard` 釋放前銷毀。
 fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_name: &str) {
     let aumid = aumid.trim();
     let launch = launch.trim();
@@ -1023,11 +1286,14 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
         return;
     }
 
-    // 優先宣告 ComGuard，保證區域內建立的所有 COM 物件（如 mgr）必先釋放再呼叫 CoUninitialize
     let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
 
     unsafe {
-        // 1. Direct protocol URI launch (e.g. QQ chat deep-link, browser URL, ms-settings)
+        if aumid == WECHAT_AUMID {
+            activate_wechat_window(launch);
+            return;
+        }
+
         if !launch.is_empty()
             && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(launch))
         {
@@ -1046,8 +1312,14 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
             }
         }
 
-        // 2. Official Windows Shell AUMID activation with launch arguments
+        if should_try_custom_activator(aumid, launch, act_type) {
+            if let Some(clsid) = resolve_custom_activator_clsid(aumid) {
+                if try_activate_custom_activator(&clsid, aumid, launch, app_name) { return; }
+            }
+        }
+
         if !aumid.is_empty() {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
                 &ApplicationActivationManager,
                 None,
@@ -1072,7 +1344,6 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
                 }
             }
 
-            // 3. Fallback: shell:AppsFolder\<aumid> or direct path
             let target = if Path::new(aumid).is_file() {
                 aumid.to_string()
             } else {
@@ -1108,6 +1379,8 @@ pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name
         return;
     };
 
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+
     let _ = thread::Builder::new()
         .name("wacisland-activate".into())
         .stack_size(ACTIVATE_THREAD_STACK_BYTES)
@@ -1124,8 +1397,6 @@ struct BrowserWindow {
     is_iconic: bool,
 }
 
-/// 純音訊徽章（無文字命中）的分數上限，嚴格低於最低文字命中分數（50），
-/// 即使加上頂部分頁列加權（20 + 25 = 45）也不會壓過暫停中的目標文字分頁。
 const AUDIO_ONLY_SCORE: u32 = 20;
 const TOP_TAB_STRIP_BONUS: u32 = 25;
 const TEXT_MATCH_MIN_SCORE: u32 = 50;
@@ -1142,7 +1413,6 @@ const AUDIO_PLAYING_BADGES: &[&str] = &[
     "오디오 재생 중",
 ];
 
-/// 將字串依非 ASCII 字母數字字元切分為詞界 token，避免 `"arc"` / `"zen"` 等短名稱子字串誤判。
 fn has_word_token(text: &str, needle: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok.eq_ignore_ascii_case(needle))
@@ -1157,7 +1427,6 @@ fn matches_exe_or_exact_lower(lower: &str, exact_name: &str, exe_name: &str) -> 
     tail == exe_name || tail == exact_name
 }
 
-/// 依 SMTC 的 `app_id` / `source_app` 辨識是否為常見桌面瀏覽器，回傳對應執行檔名稱清單。
 fn resolve_browser_exes(aumid: &str, source_app: &str) -> Option<&'static [&'static str]> {
     struct BrowserRule {
         exes: &'static [&'static str],
@@ -1212,7 +1481,6 @@ fn has_audio_playing_badge(text: &str) -> bool {
     AUDIO_PLAYING_BADGES.iter().any(|b| lower.contains(b))
 }
 
-/// 剝離分頁開頭常見的未讀計數前綴，同時支援半形 `(1)` 與全形 `（1）`。
 fn strip_leading_unread_count(s: &str) -> &str {
     for (open, close) in [('(', ')'), ('（', '）')] {
         if let Some(after_open) = s.strip_prefix(open) {
@@ -1227,7 +1495,6 @@ fn strip_leading_unread_count(s: &str) -> &str {
     s
 }
 
-/// 拆分藝人欄位中的括號別名，同時支援半形 `A (B)` 與全形 `A（B）`。
 fn split_parenthesized_alias(s: &str) -> Option<(&str, &str)> {
     for (open, close) in [('(', ')'), ('（', '）')] {
         if let Some((head, tail)) = s.split_once(open) {
@@ -1268,7 +1535,6 @@ fn normalize_media_match_text(text: &str) -> String {
     out
 }
 
-/// 預先正規化 SMTC 媒體標題與藝人，避免掃描數十個分頁時重複分配與正規化。
 struct MediaMatchQuery {
     title_norm: String,
     title_chars: usize,
@@ -1304,7 +1570,6 @@ impl MediaMatchQuery {
                 && cand_chars.saturating_mul(5) >= self.title_chars.saturating_mul(2)
                 && self.title_norm.contains(&cand_norm)
             {
-                // 反向子字串命中須達到 >= 40% 長度覆蓋比例，防止 4 字短雜訊詞誤中長標題
                 text_score += 150;
             } else {
                 let mut seg_hits = 0u32;
@@ -1343,7 +1608,6 @@ impl MediaMatchQuery {
     }
 }
 
-/// 計算瀏覽器分頁標籤或視窗標題與目前 SMTC 媒體資訊的匹配分數。
 #[cfg(test)]
 fn score_tab_or_title(candidate: &str, title: &str, artist: &str) -> u32 {
     MediaMatchQuery::new(title, artist).score(candidate)
@@ -1492,13 +1756,11 @@ unsafe fn select_tab_element(el: &IUIAutomationElement) -> (&'static str, bool) 
     ("none", false)
 }
 
-/// 依視窗 DPI 計算瀏覽器頂部分頁列高度加權帶寬（96 DPI 時為 140px）。
 fn top_tab_band_px_for_dpi(dpi: u32) -> i32 {
     let effective_dpi = if dpi == 0 { 96 } else { dpi };
     ((140i64 * effective_dpi as i64) / 96).max(140) as i32
 }
 
-/// 判斷 UIA 元素邊界矩形是否有效（排除空矩形）且位於視窗頂部分頁列區域。
 fn is_valid_top_tab_rect(r: RECT, win_top: i32, top_band_px: i32) -> bool {
     r.right > r.left
         && r.bottom > r.top
@@ -1506,7 +1768,6 @@ fn is_valid_top_tab_rect(r: RECT, win_top: i32, top_band_px: i32) -> bool {
         && r.top <= win_top + top_band_px
 }
 
-/// 當可見視窗沒有文字命中（無命中或僅純 audio 低分命中）而最小化視窗標題有文字命中時，優先切向最小化視窗。
 fn should_prefer_iconic_window(visible_best_score: Option<u32>, best_iconic_title_score: u32) -> bool {
     let visible_has_text_match =
         visible_best_score.is_some_and(|s| s >= TEXT_MATCH_MIN_SCORE);
@@ -1541,7 +1802,6 @@ unsafe fn evaluate_tab_element(
     }
 }
 
-/// 優先建立 `CUIAutomation8` / `IUIAutomation6` 並設定交易與連線逾時，失敗時退回 `CUIAutomation`。
 unsafe fn create_uia_client() -> Option<IUIAutomation> {
     if let Ok(uia6) =
         CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
@@ -1557,8 +1817,6 @@ unsafe fn create_uia_client() -> Option<IUIAutomation> {
     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
 }
 
-/// 透過 `ControlViewWalker` 有界走訪瀏覽器外框 UI 並主動剪枝 `UIA_DocumentControlTypeId`，
-/// 避免對頂層視窗使用 `TreeScope_Descendants` 深入龐大網頁 DOM 子樹，再針對真實 `Tab` 容器批次掃描 `TabItem`。
 unsafe fn find_best_tab_in_window(
     uia: &IUIAutomation,
     hwnd: HWND,
@@ -1656,7 +1914,6 @@ unsafe fn restore_and_try_select_tab(
     })
 }
 
-/// 點擊靈動島專輯封面時，優先切回已開啟的既有視窗與目標分頁（避免 Chrome 等瀏覽器重開新視窗）。
 pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist: &str) {
     let Some(exe_names) = resolve_browser_exes(aumid, source_app) else {
         activate_aumid(aumid, "", "", source_app);
@@ -1689,7 +1946,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 );
             }
 
-            // 先用純 Win32 枚舉瀏覽器視窗；若無既有瀏覽器視窗，直接於同條執行緒執行 AUMID 激活（不二次 spawn）
             let windows = unsafe { enumerate_browser_windows(exe_names) };
             let win_count = windows.len();
             if windows.is_empty() {
@@ -1699,7 +1955,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
 
             let query = MediaMatchQuery::new(&title, &artist);
 
-            // 零 UIA 快路徑：若已有視窗當前分頁標題即精確命中曲目標題（>= 200），直接拉至前景，避免載入 UIAutomationCore.dll
             if let Some((win, title_score)) = windows
                 .iter()
                 .map(|w| (w, query.score(&w.title)))
@@ -1717,7 +1972,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 return;
             }
 
-            // 優先宣告 ComGuard，保證 uia / tab_el 等所有 COM 物件皆早於 CoUninitialize 釋放
             let _com = ComGuard::init(COINIT_MULTITHREADED);
 
             unsafe {
@@ -1747,7 +2001,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     }
                 }
 
-                // 可見視窗有明確文字命中時直接切換
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best
                     .as_ref()
                     .filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE)
@@ -1764,7 +2017,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 可見視窗無命中或僅有純 audio 低分命中時，仍檢查最小化視窗的目標標題匹配
                 if let Some((iconic_win, iconic_score)) = windows
                     .iter()
                     .filter(|w| w.is_iconic)
@@ -1799,7 +2051,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 沒有更佳的最小化目標視窗時，回退至可見視窗的純 audio 命中分頁
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best {
                     bring_window_to_foreground(hwnd);
                     let (method, switched) = select_tab_element(&tab_el);
@@ -1813,7 +2064,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 若無任何分頁命中，選出最佳既有視窗拉至前景（若最小化則還原並補掃一次分頁）
                 if let Some(best_win) = windows
                     .iter()
                     .max_by_key(|w| (query.score(&w.title), u32::from(!w.is_iconic)))
@@ -1853,8 +2103,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
 
 const TELEGRAM_IMA: &[u8] = include_bytes!("../assets/telegram_msg_incoming.ima");
 
-/// Plays the selected notification sound (pre-encoded Telegram IMA-ADPCM or built-in PCM)
-/// directly via `waveOutWrite`, avoiding `mciSendStringW` / DirectShow / Media Foundation DLL bloat.
 pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
     if sound == ToastSound::Mute || volume_percent == 0 {
         return;
@@ -1985,15 +2233,25 @@ fn play_pcm_mono(samples: &[i16], sample_rate: u32) {
         };
         if waveOutPrepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
             if waveOutWrite(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
-                let ms = (samples.len() as u64 * 1000 / sample_rate as u64) + 40;
-                thread::sleep(Duration::from_millis(ms));
+                let dur_ms = samples.len() as u64 * 1000 / sample_rate as u64;
+                thread::sleep(Duration::from_millis(dur_ms + 20));
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let is_done = |h: &WAVEHDR| {
+                    std::sync::atomic::compiler_fence(Ordering::Acquire);
+                    (std::ptr::addr_of!(h.dwFlags).read_unaligned() & WHDR_DONE) != 0
+                };
+                while !is_done(&hdr) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if !is_done(&hdr) {
+                    let _ = waveOutReset(hwo);
+                }
             }
             let _ = waveOutUnprepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
         }
         let _ = waveOutClose(hwo);
     }
 }
-
 
 #[cfg(test)]
 mod toast_icon_tests {
@@ -2004,11 +2262,9 @@ mod toast_icon_tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        // Verify Win32 executable icon extraction works via lightweight PrivateExtractIconsW
         let explorer = extract_app_icon_by_aumid(r"C:\Windows\explorer.exe", None);
         assert!(explorer.is_some(), "should extract real icon from explorer.exe");
 
-        // Verify UWP/MSIX package icon extraction works via kernel32 + AppxManifest.xml
         let uwp_candidates = [
             "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
             "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
@@ -2027,12 +2283,10 @@ mod toast_icon_tests {
             "should extract at least one UWP/MSIX package icon via kernel32 + AppxManifest.xml"
         );
 
-        // Verify Telegram IMA-ADPCM chime decodes cleanly without MCI/DirectShow
         let decoded = decode_ima_adpcm(TELEGRAM_IMA, 0.5).expect("should decode TELEGRAM_IMA");
         assert_eq!(decoded.0, 22050);
         assert!(decoded.1.len() > 20_000);
 
-        // Ensure NONE of the heavy Windows Shell / XAML / DirectShow / MF DLLs were pulled in
         for forbidden in [
             windows::core::w!("Windows.UI.Xaml.dll"),
             windows::core::w!("StartTileData.dll"),
@@ -2060,7 +2314,6 @@ mod toast_icon_tests {
         assert_eq!(resolve_browser_exes("Edge", "Edge"), Some(&["msedge.exe"][..]));
         assert_eq!(resolve_browser_exes("cloudmusic.exe", "网易云音乐"), None);
 
-        // 驗證 Arc / Zen 精確比對，避免寬鬆子字串誤判非瀏覽器應用
         assert_eq!(resolve_browser_exes("Arc.exe", "Arc"), Some(&["arc.exe"][..]));
         assert_eq!(
             resolve_browser_exes("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
@@ -2087,7 +2340,6 @@ mod toast_icon_tests {
         assert!(s_audio_only + TOP_TAB_STRIP_BONUS < TEXT_MATCH_MIN_SCORE);
         assert_eq!(s_unrelated, 0);
 
-        // 真實日誌案例：Twitch 主播名＋帳號名與半形／全形未讀計數前綴
         let s_hiyumii = score_tab_or_title("(1) HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
         let s_hiyumii_fw =
             score_tab_or_title("（12）HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
@@ -2096,7 +2348,6 @@ mod toast_icon_tests {
         assert_eq!(s_hiyumii_fw, s_hiyumii);
         assert_eq!(s_baha, 0);
 
-        // 暫停中的文字命中分頁（無 audio 徽章）必須高於別分頁的純 audio 低分（含頂部加權）
         assert!(s_hiyumii > s_audio_only + TOP_TAB_STRIP_BONUS);
 
         let s_simple = score_tab_or_title(
@@ -2119,7 +2370,6 @@ mod toast_icon_tests {
         assert!(s_jinian_fw >= TEXT_MATCH_MIN_SCORE);
         assert!(s_jinian > s_audio_only + TOP_TAB_STRIP_BONUS);
 
-        // 長度覆蓋比例門檻：4 字短雜訊詞不應在長標題上拿到反向子字串 150 分
         let long_title = "Today Live News Report From Global Studio 2026 Special";
         assert_eq!(score_tab_or_title("news", long_title, ""), 0);
         assert_eq!(
@@ -2130,7 +2380,6 @@ mod toast_icon_tests {
 
     #[test]
     fn top_tab_rect_dpi_scaling_and_iconic_preference() {
-        // DPI 感知頂部分頁帶寬與空矩形過濾
         assert_eq!(top_tab_band_px_for_dpi(96), 140);
         assert_eq!(top_tab_band_px_for_dpi(144), 210);
         assert_eq!(top_tab_band_px_for_dpi(192), 280);
@@ -2155,13 +2404,51 @@ mod toast_icon_tests {
             top_tab_band_px_for_dpi(96)
         ));
 
-        // 可見視窗僅純 audio 低分命中時，應優先最小化視窗的文字命中
         assert!(should_prefer_iconic_window(
             Some(AUDIO_ONLY_SCORE + TOP_TAB_STRIP_BONUS),
             TEXT_MATCH_MIN_SCORE
         ));
         assert!(!should_prefer_iconic_window(Some(65), 200));
         assert!(!should_prefer_iconic_window(Some(AUDIO_ONLY_SCORE), 0));
+    }
 
+    #[test]
+    fn custom_activator_guid_and_lnk_propstore_parsing() {
+        let g = GUID::from_u128(0x53e31837_6600_4a81_9395_75cffe746f94);
+        assert_eq!(parse_guid_str("{53E31837-6600-4A81-9395-75CFFE746F94}"), Some(g));
+        assert_eq!(parse_guid_str(" 53e31837-6600-4a81-9395-75cffe746f94 "), Some(g));
+        assert_eq!(parse_guid_str("{00000000-0000-0000-0000-000000000000}"), None);
+        assert_eq!(parse_guid_str("bad"), None);
+
+        let mut lnk = vec![0u8; 80];
+        lnk[0] = 0x4C;
+        lnk.extend_from_slice(&APPUSERMODEL_PROPSTORE_MAGIC);
+        lnk.extend_from_slice(&[29, 0, 0, 0, 26, 0, 0, 0, 0, 72, 0, 0, 0]);
+        lnk.extend_from_slice(&g.data1.to_le_bytes());
+        lnk.extend_from_slice(&g.data2.to_le_bytes());
+        lnk.extend_from_slice(&g.data3.to_le_bytes());
+        lnk.extend_from_slice(&g.data4);
+        let id: Vec<u16> = "Chrome\\App\0".encode_utf16().collect();
+        lnk.extend_from_slice(&((17 + id.len() * 2) as u32).to_le_bytes());
+        lnk.extend_from_slice(&[5, 0, 0, 0, 0, 31, 0, 0, 0]);
+        lnk.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        for u in id { lnk.extend_from_slice(&u.to_le_bytes()); }
+        lnk.extend_from_slice(&[0u8; 4]);
+        let sz = (lnk.len() - 76) as u32;
+        lnk[76..80].copy_from_slice(&sz.to_le_bytes());
+        assert_eq!(parse_lnk_toast_activator(&lnk, "chrome/app"), Some(g));
+        assert_eq!(parse_lnk_toast_activator(&lnk, "MSEdge"), None);
+        assert!(!should_try_custom_activator("com.squirrel.Discord.Discord", "", ""));
+        assert!(!should_try_custom_activator("Chrome", "arg=1", "system"));
+        assert!(should_try_custom_activator("Chrome", "0|Default|https://example.com", ""));
+    }
+
+    #[test]
+    fn wechat_exe_matching_and_icon_decode() {
+        assert!(is_wechat_exe_path(r"C:\Program Files\Tencent\WeChat\WeChat.exe"));
+        assert!(is_wechat_exe_path(r"D:\Apps\Weixin\Weixin.exe"));
+        assert!(!is_wechat_exe_path(r"C:\Program Files\Tencent\WeChat\WeChatAppEx.exe"));
+        assert!(!is_wechat_exe_path(r"C:\Windows\explorer.exe"));
+        assert!(AlbumArt::decode_toast_icon(WECHAT_ICON_PNG).is_ok());
     }
 }

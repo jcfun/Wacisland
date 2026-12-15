@@ -53,7 +53,6 @@ pub const DUAL_LYRIC_SECONDARY_FONT_SIZE: f32 = 9.6;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
 pub const LYRIC_GAP_RIGHT_VIZ: f32 = 6.0;
 pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
-/// Visual optical-center compensation for Microsoft YaHei UI CJK/Latin metrics inside compact pill.
 const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.35;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
 const LYRIC_BLUR_PAD_X: f32 = 10.0;
@@ -170,8 +169,6 @@ impl CachedWaveLayout {
         }
     }
 
-    /// Maps a UTF-16 word scan `(utf16_start, utf16_end, frac)` to an exact pixel X offset
-    /// in `0.0..=self.total_width` using DirectWrite cluster metrics.
     fn x_for_utf16_scan(&self, utf16_start: usize, utf16_end: usize, frac: f32) -> f32 {
         if self.clusters.is_empty() || self.total_width <= 0.0 {
             return 0.0;
@@ -201,8 +198,6 @@ impl CachedWaveLayout {
     }
 }
 
-/// Exact closed-form unit damped harmonic spring response (0 -> 1) at time `t >= 0`.
-/// Gives every staggered character genuine nonlinear spring physics with zero per-char state.
 fn eval_unit_spring(t: f32, stiffness: f32, bounce: f32) -> f32 {
     if t <= 0.0 {
         return 0.0;
@@ -230,7 +225,6 @@ fn wave_stagger_secs(count: usize, max_spread: f32, per_char: f32) -> f32 {
     }
 }
 
-/// Computes exact completion duration for `SlideWave` so the last character's spring fully settles.
 pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
     let out_spread = if out_chars > 1 {
         wave_stagger_secs(out_chars, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS)
@@ -249,16 +243,11 @@ pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaveBlurPass {
-    /// Draw full alpha directly (used by `SlideWave`).
     All,
-    /// Draw crisp portion `(1 - blur_weight)` directly on main target (used by `SlideWaveBlur`).
     CrispOnly,
-    /// Draw soft blurred portion `blur_weight` into offscreen blur bitmap (used by `SlideWaveBlur`).
     BlurOnly,
 }
 
-/// Fast O(1) check whether any character/dot in a wave pass currently has non-zero blur weight,
-/// avoiding wasted offscreen render-target switches & GPU blur dispatches on fully crisp/invisible frames.
 fn wave_has_any_blur(elapsed: f32, count: usize, is_outgoing: bool) -> bool {
     if count == 0 {
         return false;
@@ -282,7 +271,6 @@ fn wave_has_any_blur(elapsed: f32, count: usize, is_outgoing: bool) -> bool {
     }
 }
 
-/// Returns `(dy, alpha, blur_weight)` for outgoing character `idx` in `SlideWave` / `SlideWaveBlur`.
 fn wave_char_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
     let stagger = wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS);
     let u = (elapsed - idx as f32 * stagger).max(0.0);
@@ -297,7 +285,6 @@ fn wave_char_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32)
     (dy, alpha, blur_w)
 }
 
-/// Returns `(dy, alpha, blur_weight)` for incoming character `idx` in `SlideWave` / `SlideWaveBlur`.
 fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
     let stagger = wave_stagger_secs(count, WAVE_IN_MAX_SPREAD_SECS, WAVE_IN_PER_CHAR_SECS);
     let u = elapsed - (WAVE_INCOMING_LEAD_SECS + idx as f32 * stagger);
@@ -329,17 +316,12 @@ pub struct LyricRenderState<'a> {
     pub current: LyricContent<'a>,
     pub outgoing: LyricContent<'a>,
     pub transitioning: bool,
-    /// Nonlinear damped spring value (starts at 0.0, springs organically to 1.0).
     pub spring_value: f32,
-    /// Monotonic transition elapsed seconds (for strictly non-reversing opacity & blur).
     pub elapsed_secs: f32,
     pub transition_mode: LyricTransition,
-    /// Countdown remaining seconds in `(0.0, COUNTDOWN_WINDOW_SECS]` when showing KTV dots.
     pub countdown_remaining: f32,
     pub horizontal_offset: f32,
-    /// Optional word-by-word Karaoke scan `(utf16_start, utf16_end, frac)` for `current` line.
     pub karaoke_scan: Option<(usize, usize, f32)>,
-    /// Optional second line (translation or upcoming next line) when dual-line lyrics are active.
     pub secondary: Option<&'a str>,
     pub outgoing_secondary: Option<&'a str>,
     pub dual_active: bool,
@@ -381,13 +363,11 @@ fn lyric_transition_kinematics(
     let use_slide = matches!(mode, LyricTransition::SlideBlur | LyricTransition::Slide);
     let use_blur = allow_blur && matches!(mode, LyricTransition::SlideBlur | LyricTransition::Blur);
 
-    // Outgoing glides upward along a crisp nonlinear exponential curve (never reverses).
     let out_dy = if use_slide {
         -LYRIC_SLIDE_DISTANCE * (1.0 - (-8.5 * t).exp())
     } else {
         0.0
     };
-    // Incoming rises along the real nonlinear damped harmonic spring (organic velocity + subtle settle).
     let in_dy = if use_slide {
         LYRIC_SLIDE_DISTANCE * (1.0 - spring_val)
     } else {
@@ -457,6 +437,9 @@ pub enum HitTarget {
     AlbumArt,
     Clipboard(crate::widgets::ClipboardHit),
     Calendar(crate::widgets::CalendarHit),
+    Clock(crate::widgets::ClockHit),
+    AiQuota(crate::widgets::AiQuotaHit),
+    FileRelay(crate::widgets::FileRelayHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -515,6 +498,9 @@ pub struct IslandLayout {
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     pub clipboard_layout: crate::widgets::ClipboardCardLayout,
     pub calendar_layout: crate::widgets::CalendarCardLayout,
+    pub clock_layout: crate::widgets::ClockCardLayout,
+    pub ai_layout: crate::widgets::AiQuotaCardLayout,
+    pub file_relay_layout: crate::widgets::FileRelayCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -537,7 +523,6 @@ impl IslandLayout {
             w: SIDE_BUTTON_W,
             h: SIDE_ROW_H,
         };
-        // Settings hugs the screen edge. Transport always reads previous, play, next.
         self.btn_settings = button(settings_x);
         self.btn_prev = button(transport_x);
         self.btn_play = button(transport_x + SIDE_BUTTON_W);
@@ -612,7 +597,6 @@ pub(super) fn side_content_reserve(show_visualizer: bool) -> f32 {
 }
 
 pub(super) fn side_media_width(content_width: f32, show_visualizer: bool) -> f32 {
-    // Leave a small optical margin for glyph overhangs, just as on the horizontal island.
     (content_width + side_content_reserve(show_visualizer) + 2.0).max(SIDE_MEDIA_MIN_W)
 }
 
@@ -620,7 +604,6 @@ impl SideMediaHeader {
     fn new(pill: Rect, side: Side, morph: f32, show_visualizer: bool) -> Self {
         let progress = smoothstep(0.08, 0.93, morph);
         let cy = pill.y + pill.h * 0.5;
-        // Keep both rows centered as one group while the height spring settles.
         let first_row_y = cy - SIDE_ROW_H;
         let first_row_cy = first_row_y + SIDE_ROW_H * 0.5;
         let mini_half = MINI_SIZE * 0.5;
@@ -685,7 +668,6 @@ struct MediaHeader {
     art_radius: f32,
     title: Rect,
     title_scale: f32,
-    /// Constant final DirectWrite width for expanded title & artist (immune to spring overshoot!).
     expanded_title_lane: f32,
     visualizer: Rect,
     progress: f32,
@@ -700,7 +682,6 @@ impl MediaHeader {
         show_visualizer: bool,
         has_metadata: bool,
     ) -> Self {
-        // Keep the compact layout fixed around the spring's final crossing (above 36dp dual-line height).
         let t = smoothstep(38.0, 142.0, pill.h);
         // Once the width spring crosses its target, cancel the centering shift
         // so the cover never makes a second sideways jump while the rebound
@@ -719,8 +700,6 @@ impl MediaHeader {
         };
         let compact_h_clamped = pill.h.clamp(28.0, DUAL_LYRIC_COMPACT_H);
         let compact_cy = compact_h_clamped * 0.5;
-        // Scale compact album cover smoothly from 18dp (single-line 28dp pill) to 26dp (dual-line 36dp pill)
-        // for optical balance with stacked dual-line lyrics while keeping identical 5dp top/bottom margins.
         let dual_t = clamp01((compact_h_clamped - 28.0) / (DUAL_LYRIC_COMPACT_H - 28.0));
         let compact_art_size = lerp(COMPACT_ART_SIZE, 26.0, dual_t);
         let compact_art_radius = lerp(COMPACT_ART_RADIUS, 9.0, dual_t);
@@ -948,7 +927,6 @@ mod tests {
                         {
                             assert!((header.title.w - settled.title.w).abs() < 0.001);
                         }
-                        // Expanded title layout lane stays strictly invariant to pill.w spring bounce
                         assert_eq!(header.expanded_title_lane, settled.expanded_title_lane);
                         assert!(header.art.y >= 10.0);
                         assert!(header.art.y + header.art.h <= 10.0 + h);
@@ -1049,7 +1027,6 @@ mod tests {
     #[test]
     fn lyric_kinematics_use_nonlinear_spring_and_visible_blur() {
         use super::{lyric_transition_kinematics, LyricTransition, LYRIC_SLIDE_BLUR_SIGMA};
-        // Mid-transition with nonlinear spring rising cleanly
         let (out_mid, in_mid) =
             lyric_transition_kinematics(0.75, 0.14, LyricTransition::SlideBlur, true);
         assert!(out_mid.dy < -8.0);
@@ -1057,19 +1034,16 @@ mod tests {
         assert!(out_mid.blur_sigma > 2.2 && out_mid.blur_sigma <= LYRIC_SLIDE_BLUR_SIGMA);
         assert!(in_mid.blur_sigma > 1.8 && in_mid.blur_sigma <= LYRIC_SLIDE_BLUR_SIGMA);
 
-        // Nonlinear spring overshoot moves incoming slightly past 0 then settles cleanly
         let (_, in_over) =
             lyric_transition_kinematics(1.04, 0.28, LyricTransition::SlideBlur, true);
         assert!(in_over.dy < 0.0);
 
-        // Slide-only / performance mode disables blur completely
         let (out_slide, in_slide) =
             lyric_transition_kinematics(0.6, 0.12, LyricTransition::Slide, true);
         assert_eq!(out_slide.blur_sigma, 0.0);
         assert_eq!(in_slide.blur_sigma, 0.0);
         assert!(out_slide.dy < 0.0 && in_slide.dy > 0.0);
 
-        // Blur-only disables vertical slide and provides visible optical blur
         let (out_blur, in_blur) =
             lyric_transition_kinematics(0.5, 0.16, LyricTransition::Blur, true);
         assert_eq!(out_blur.dy, 0.0);
@@ -1082,7 +1056,6 @@ mod tests {
     fn wave_slide_staggers_characters_in_a_continuous_spring_ribbon() {
         use super::{wave_char_incoming, wave_char_outgoing, wave_transition_duration_secs};
         let n = 10;
-        // Outgoing: earlier characters peel upward and soften into blur ahead of later characters
         let (dy0, a0, bw0) = wave_char_outgoing(0.10, 0, n);
         let (dy4, a4, bw4) = wave_char_outgoing(0.10, 4, n);
         let (dy9, a9, bw9) = wave_char_outgoing(0.10, 9, n);
@@ -1090,7 +1063,6 @@ mod tests {
         assert!(a0 < a4 && a9 == 1.0);
         assert!(bw0 > bw4 && bw9 == 0.0);
 
-        // Incoming: earlier characters rise and sharpen into focus ahead of later characters
         let (idy0, ia0, ibw0) = wave_char_incoming(0.18, 0, n);
         let (idy4, ia4, ibw4) = wave_char_incoming(0.18, 4, n);
         let (_, ia9, _) = wave_char_incoming(0.18, 9, n);
@@ -1098,8 +1070,6 @@ mod tests {
         assert!(ia0 > ia4 && ia9 == 0.0);
         assert!(ibw0 < ibw4);
 
-        // After computed transition duration, last character has cleanly settled crisp at dy ~ 0, alpha = 1
-        // and critically-damped spring never overshoots upward (dy >= 0 throughout).
         let dur = wave_transition_duration_secs(n, n);
         for step in 0..=40 {
             let t = dur * (step as f32 / 40.0);
@@ -1443,10 +1413,8 @@ impl IslandRenderer {
             .clamp(32.0, 110.0);
         let time_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_time, &notif.time_label)
             .max(32.0);
-        // Add a small 2dp safety margin so trailing-aligned text never ellipsizes due to subpixel rounding.
         let right_w = (app_w.max(time_w) + 2.0).clamp(36.0, 110.0);
         let center_w = title_w.max(body_w).clamp(96.0, 480.0);
-        // Left pad(10) + avatar(36) + gap(11) + center + gap(14) + right + right pad(18)
         let total_w = 10.0 + 36.0 + 11.0 + center_w + 14.0 + right_w + 18.0;
         self.toast_measure_id = notif.id;
         self.toast_measured_w = total_w;
@@ -1503,11 +1471,13 @@ impl IslandRenderer {
 
     pub fn system_notice_min_width(&self, gpu:&GpuContext, notice:&SystemNotice)->f32 {
         let minimum=match notice.kind {
-            NoticeKind::Input=>160.0, NoticeKind::Volume=>228.0,
-            NoticeKind::UsbInserted|NoticeKind::UsbRemoved=>220.0,
+            NoticeKind::Input=>160.0, NoticeKind::CapsLock=>168.0,
+            NoticeKind::Volume|NoticeKind::Brightness=>228.0,
+            NoticeKind::UsbInserted|NoticeKind::UsbRemoved
+            |NoticeKind::PeripheralConnected|NoticeKind::PeripheralDisconnected=>220.0,
             NoticeKind::NetworkConnected|NoticeKind::NetworkDisconnected=>200.0,
         };
-        if notice.kind==NoticeKind::Volume { return minimum; }
+        if matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness) { return minimum; }
         (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text)+48.0).clamp(minimum,440.0)
     }
 
@@ -1515,16 +1485,17 @@ impl IslandRenderer {
         let dark = cfg.is_dark_effective();
         let tone = if dark { 0.96 } else { 0.10 };
         let cy = pill.y + pill.h * 0.5;
+        let is_meter = matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness);
         if self.notice_text != notice.text {
             self.notice_text.clone_from(&notice.text);
             self.notice_text_width=Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text);
         }
-        let desired = if notice.kind == NoticeKind::Volume { 220.0 } else { self.notice_text_width + 24.0 };
+        let desired = if is_meter { 220.0 } else { self.notice_text_width + 24.0 };
         let width = desired.min((pill.w-16.0).max(32.0));
         let pill = Rect { x: pill.x+(pill.w-width-16.0)*0.5,w:width+16.0,..pill };
         self.svg.draw(dc, notice.icon(), pill.x + 16.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
         unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
-        if notice.kind == NoticeKind::Volume {
+        if is_meter {
             let x = pill.x + 34.0;
             let w = (pill.w - 92.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
@@ -1625,7 +1596,6 @@ impl IslandRenderer {
             }
         };
 
-        // Left circular icon badge (iOS Dynamic Island style)
         let badge_r = 10.5;
         let badge_cx = pill.x + 12.0 + badge_r;
         let badge_cy = pill.y + pill.h * 0.5;
@@ -1648,7 +1618,6 @@ impl IslandRenderer {
                 self.draw_ios_cable_icon(dc, badge_cx, badge_cy, accent, true, is_dark);
             }
             PowerBannerKind::LowBattery => {
-                // Crisp iOS exclamation glyph inside red soft badge
                 unsafe {
                     self.solid_brush.SetColor(&accent);
                     dc.FillRoundedRectangle(
@@ -1676,7 +1645,6 @@ impl IslandRenderer {
             }
         }
 
-        // Right iOS horizontal battery icon
         let bat_w = 26.0;
         let bat_h = 12.8;
         let nub_gap = 1.1;
@@ -1696,7 +1664,6 @@ impl IslandRenderer {
             is_dark,
         );
 
-        // Percentage text right next to battery
         let pct_w = 40.0;
         let pct_x = bat_x - 5.5 - pct_w;
         let pct_text = format!("{}%", banner.percent);
@@ -1715,7 +1682,6 @@ impl IslandRenderer {
             &self.solid_brush,
         );
 
-        // Left status label
         let label_x = badge_cx + badge_r + 7.5;
         let label_w = (pct_x - label_x - 2.0).max(20.0);
         unsafe { self.solid_brush.SetColor(&primary); }
@@ -1745,7 +1711,6 @@ impl IslandRenderer {
     ) {
         unsafe {
             self.solid_brush.SetColor(&color);
-            // Two precision prongs at top
             for dx in [-1.85_f32, 1.85_f32] {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -1761,7 +1726,6 @@ impl IslandRenderer {
                     &self.solid_brush,
                 );
             }
-            // Plug housing (SF Symbols powerplug proportions)
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1775,7 +1739,6 @@ impl IslandRenderer {
                 },
                 &self.solid_brush,
             );
-            // Strain-relief collar
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1789,7 +1752,6 @@ impl IslandRenderer {
                 },
                 &self.solid_brush,
             );
-            // Cord stem
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1804,7 +1766,6 @@ impl IslandRenderer {
                 &self.solid_brush,
             );
             if slashed {
-                // Subtle knockout line behind diagonal slash for SF Symbols clarity
                 let cut = if is_dark {
                     rgba(0.08, 0.08, 0.11, 0.90)
                 } else {
@@ -1845,7 +1806,6 @@ impl IslandRenderer {
         is_dark: bool,
     ) {
         unsafe {
-            // Outer rounded capsule body
             self.solid_brush.SetColor(&outline);
             dc.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -1862,7 +1822,6 @@ impl IslandRenderer {
                 1.2,
                 None,
             );
-            // Positive terminal nub on right
             let nub_h = 4.6;
             let nub_y = y + (h - nub_h) * 0.5;
             dc.FillRoundedRectangle(
@@ -1879,7 +1838,6 @@ impl IslandRenderer {
                 &self.solid_brush,
             );
 
-            // Inner charge fill bar
             let inset = 2.1;
             let max_fill_w = (w - inset * 2.0).max(2.0);
             let frac = (percent.min(100) as f32) / 100.0;
@@ -1905,7 +1863,6 @@ impl IslandRenderer {
                 );
             }
 
-            // Crisp Apple SF-Symbols lightning bolt centered on battery when charging
             if charging {
                 if let Ok(factory) = dc.GetFactory() {
                     if let Ok(path) = factory.CreatePathGeometry() {
@@ -1977,7 +1934,6 @@ impl IslandRenderer {
             rgba(0.0, 0.0, 0.0, 0.12)
         };
 
-        // Left slot: real sender avatar (circular) + optional bottom-right app icon badge
         if let Some(avatar_bmp) = self.toast_avatar.clone() {
             let r = if notif.avatar_circle { icon_size * 0.5 } else { 10.0 };
             self.draw_rounded_bitmap(dc, &avatar_bmp, icon_rect, r);
@@ -2049,7 +2005,6 @@ impl IslandRenderer {
                     &self.solid_brush,
                 );
             }
-            // Centered SVG glyph (draw() takes center cx, cy!)
             self.svg.draw(
                 dc,
                 IconKind::Sparkles,
@@ -2068,7 +2023,6 @@ impl IslandRenderer {
         let center_w = (right_x - center_x - 14.0).max(40.0);
         let top_y = pill.y + (pill.h - 34.0) * 0.5;
 
-        // Center top: Bold Sender / Title
         unsafe { self.solid_brush.SetColor(&primary); }
         draw_text(
             dc,
@@ -2083,7 +2037,6 @@ impl IslandRenderer {
             &self.solid_brush,
         );
 
-        // Center bottom: Message body
         unsafe { self.solid_brush.SetColor(&secondary); }
         draw_text(
             dc,
@@ -2098,7 +2051,6 @@ impl IslandRenderer {
             &self.solid_brush,
         );
 
-        // Right top: AppName (strictly right-aligned)
         unsafe { self.solid_brush.SetColor(&primary); }
         draw_text(
             dc,
@@ -2113,7 +2065,6 @@ impl IslandRenderer {
             &self.solid_brush,
         );
 
-        // Right bottom: Time (strictly right-aligned)
         unsafe { self.solid_brush.SetColor(&muted); }
         draw_text(
             dc,
@@ -2160,7 +2111,14 @@ impl IslandRenderer {
         w
     }
 
-    /// Measures exact horizontal width (in DIPs) of a compact lyric line without ellipsis or width cap.
+    pub fn measure_compact_widget_widths(
+        &mut self,
+        cfg: &AppConfig,
+        snap: &crate::widgets::WidgetSnapshot,
+    ) -> [f32; crate::widgets::WidgetKind::COUNT] {
+        self.widget_renderer.measure_compact_widths(cfg, snap)
+    }
+
     pub fn measure_compact_lyric_width(&mut self, gpu: &GpuContext, lyric: &str) -> f32 {
         let trimmed = lyric.trim();
         if trimmed.is_empty() {
@@ -2193,7 +2151,6 @@ impl IslandRenderer {
         w
     }
 
-    /// Measures and caches the horizontal width (in DIPs) and UTF-16 buffer of a Xiaoyu greeting phrase.
     pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &str) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -2226,8 +2183,6 @@ impl IslandRenderer {
         w
     }
 
-    /// Measures and caches the expanded card width needed to display Xiaoyu + both text lines
-    /// + settings gear completely without clipping or `...` ellipsis truncation.
     pub fn measure_xiaoyu_expanded_width(
         &mut self,
         gpu: &GpuContext,
@@ -2254,7 +2209,6 @@ impl IslandRenderer {
         };
         let hw = measure(headline, &self.fmt_exp_title, 14.0);
         let sw = measure(subline, &self.fmt_idle_sub, 10.5);
-        // Left Xiaoyu showcase lane (78dp) + full text width + 14dp breathing + right gear lane (46dp)
         let needed = (78.0 + hw.max(sw) + 60.0).clamp(306.0, 580.0);
         self.cached_xiaoyu_exp_headline.clear(); self.cached_xiaoyu_exp_headline.push_str(headline);
         self.cached_xiaoyu_exp_subline.clear();
@@ -2263,7 +2217,6 @@ impl IslandRenderer {
         needed
     }
 
-    /// Releases cached Xiaoyu vector geometries & buffers immediately when Xiaoyu becomes dormant.
     pub fn release_xiaoyu_resources(&mut self) {
         self.xiaoyu_renderer.clear();
         self.cached_xiaoyu_greeting.clear();
@@ -2342,6 +2295,30 @@ impl IslandRenderer {
                     HitTarget::None
                 };
             }
+            let clock_hit = layout.clock_layout.hit_test(x, y);
+            if clock_hit != crate::widgets::ClockHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::Clock(clock_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
+            let ai_hit = layout.ai_layout.hit_test(x, y);
+            if ai_hit != crate::widgets::AiQuotaHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::AiQuota(ai_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
+            let relay_hit = layout.file_relay_layout.hit_test(x, y);
+            if relay_hit != crate::widgets::FileRelayHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::FileRelay(relay_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2389,6 +2366,10 @@ impl IslandRenderer {
 
     pub fn release_clipboard_thumbs(&self) {
         self.widget_renderer.release_clipboard_thumbs();
+    }
+
+    pub fn release_file_relay_icons(&self) {
+        self.widget_renderer.release_file_relay_icons();
     }
 
     pub fn expire_blur_surface(&mut self) {
@@ -2458,6 +2439,11 @@ impl IslandRenderer {
         cal_view_ym: (i32, u8),
         cal_selected_ymd: (i32, u8, u8),
         cal_scroll: usize,
+        clock_tab: crate::clock::ClockTab,
+        clock_scroll: usize,
+        clock_city_picker: bool,
+        clock_alarm_editor: Option<&crate::widgets::ClockAlarmEditor>,
+        file_relay_scroll: usize,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2506,7 +2492,6 @@ impl IslandRenderer {
         let primary_hidden = !cfg.primary_zone_enabled && !side_mode;
         let suppress_primary = primary_hidden && morph_t < 0.25;
 
-        // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
         let (show_page_prev, show_page_next) = if toast.is_none() && power_banner.is_none() {
             pager_nav
         } else {
@@ -2568,8 +2553,6 @@ impl IslandRenderer {
                 h: 32.0,
             };
         } else {
-            // Compact icon-only settings button on right of idle expanded card
-            // Nudge slightly left when the right pager bar is active so they never touch.
             let right_inset = if !side_mode && show_page_next { 46.0 } else { 40.0 };
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - right_inset,
@@ -2657,8 +2640,6 @@ impl IslandRenderer {
         } else {
             HitTarget::None
         };
-        // Isolate media track-change blur strictly to the media view so switching songs
-        // in the background never blurs other expanded widgets, Toasts, or Banners.
         let media_track_blur =
             if expanded_widget.is_some() || toast.is_some() || power_banner.is_some() {
                 0.0
@@ -2675,6 +2656,9 @@ impl IslandRenderer {
         };
         self.layout.clipboard_layout.clear();
         self.layout.calendar_layout.clear();
+        self.layout.clock_layout.clear();
+        self.layout.ai_layout.clear();
+        self.layout.file_relay_layout.clear();
         let clip_hover = match hover_target {
             HitTarget::Clipboard(ch) => ch,
             _ => crate::widgets::ClipboardHit::None,
@@ -2770,7 +2754,6 @@ impl IslandRenderer {
                 cfg.show_visualizer,
             )
         });
-        // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle, Toast, or widget card)
         self.layout.art_hit = if toast.is_none()
             && expanded_widget.is_none()
             && !suppress_primary
@@ -2786,9 +2769,6 @@ impl IslandRenderer {
             Rect::default()
         };
 
-        // Pre-render subtle lyric blur surfaces onto TWO independent ID2D1Effects BEFORE main SwapChain BeginDraw
-        // so outgoing & incoming never overwrite each other in Direct2D's deferred command buffer,
-        // and album cover & visualizer remain 100% crisp.
         let lyric_allow_blur = allow_blur && !cfg.performance_mode;
         let (kin_out, kin_in) = lyric_transition_kinematics(
             lyrics.spring_value,
@@ -2811,8 +2791,6 @@ impl IslandRenderer {
             lyrics.transition_mode,
             LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
         );
-        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc).
-        // When the previous `current` line becomes `outgoing`, swap caches in O(1) to avoid rebuilding its DirectWrite layout on frame 0!
         if has_lyric && lyric_alpha > 0.01 {
             if lyrics.transitioning && is_wave_mode {
                 if let LyricContent::Text(out_txt) = lyrics.outgoing {
@@ -2904,7 +2882,6 @@ impl IslandRenderer {
                 self.lyric_blur_effect_in = gpu.create_gaussian_blur_effect(dc).ok();
             }
             if self.lyric_blur_effect_out.is_some() && self.lyric_blur_effect_in.is_some() {
-                // Reuse existing tiny lyric bitmaps if large enough; grow only when needed.
                 let need_realloc = self.lyric_blur_out.is_none()
                     || self.lyric_blur_in.is_none()
                     || px_w > self.lyric_blur_px_size.0
@@ -2994,8 +2971,6 @@ impl IslandRenderer {
             }
         }
 
-        // Pre-render soft blur layer for Xiaoyu's per-character speech wave (reuses lyric_blur_in
-        // which is completely idle when no media is playing — zero extra VRAM, auto-expires after 5s).
         let mut prepared_xiaoyu_blur: Option<(ID2D1Bitmap1, f32, f32)> = None;
         let xiaoyu_compact_text_alpha = if side_mode {
             0.0
@@ -3072,8 +3047,6 @@ impl IslandRenderer {
             self.xiaoyu_wave_cache = CachedWaveLayout::default();
         }
 
-        // Pre-render functional widgets into a tiny 1Hz cached bitmap BEFORE main BeginDraw
-        // so 60Hz/280Hz playback & lyric frames cost only 1 hardware DrawBitmap (~0.0% GPU)!
         let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
         self.widget_renderer.prepare_cache(
             gpu,
@@ -3087,8 +3060,6 @@ impl IslandRenderer {
             show_widgets && widget_alpha > 0.01,
         );
 
-        // Draw the same layout in both modes. Only the enabled mode sends the content through
-        // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
             if let Some(banner) = power_banner {
                 match banner {
@@ -3252,8 +3223,28 @@ impl IslandRenderer {
                             HitTarget::Calendar(ch) => ch,
                             _ => crate::widgets::CalendarHit::None,
                         },
+                        clock_tab,
+                        clock_scroll,
+                        clock_city_picker,
+                        clock_alarm_editor,
+                        match hover_target {
+                            HitTarget::Clock(ch) => ch,
+                            _ => crate::widgets::ClockHit::None,
+                        },
+                        match hover_target {
+                            HitTarget::AiQuota(ah) => ah,
+                            _ => crate::widgets::AiQuotaHit::None,
+                        },
+                        file_relay_scroll,
+                        match hover_target {
+                            HitTarget::FileRelay(fh) => fh,
+                            _ => crate::widgets::FileRelayHit::None,
+                        },
                         &mut renderer.layout.clipboard_layout,
                         &mut renderer.layout.calendar_layout,
+                        &mut renderer.layout.clock_layout,
+                        &mut renderer.layout.ai_layout,
+                        &mut renderer.layout.file_relay_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,
@@ -3301,8 +3292,6 @@ impl IslandRenderer {
                     self.blur_effect = gpu.create_gaussian_blur_effect(dc).ok();
                 }
                 if self.blur_effect.is_some() {
-                    // Tightly crop offscreen morph blur surface to active pill + slide bounds + blur halo
-                    // instead of allocating full SwapChain size (cuts 5-15 MB transient GPU/D2D spikes!).
                     let target_px = main_target.GetPixelSize();
                     let scale = (self.dpi / 96.0).max(0.5);
                     let target_w_dip = target_px.width as f32 / scale;
@@ -3315,7 +3304,6 @@ impl IslandRenderer {
                         .min(target_w_dip);
                     let max_y = ((outline.y + outline.h).max(slide_pill.y + slide_pill.h) + pad)
                         .min(target_h_dip);
-                    // Snap origin to whole physical pixels so text & cover stay crisp inside the offscreen target.
                     let origin_px_x = (min_x * scale).floor().max(0.0);
                     let origin_px_y = (min_y * scale).floor().max(0.0);
                     let origin_x = origin_px_x / scale;
@@ -3362,7 +3350,6 @@ impl IslandRenderer {
                 }
             }
 
-            // Main SwapChain Pass
             dc.SetTarget(main_target);
             dc.BeginDraw();
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3371,8 +3358,6 @@ impl IslandRenderer {
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             }
 
-            // Let the compositor apply one antialiased silhouette to the completed
-            // backdrop and swap chain. The Direct2D fallback uses the same shape.
             let padding = 2.0 * 96.0 / self.dpi;
             let outline_bounds = self.layout.outline_bounds();
             let fill = D2D_RECT_F {
@@ -3457,12 +3442,13 @@ impl IslandRenderer {
                 }
             }
 
-            if effective_material(cfg.material, acrylic_available) == GlassMaterial::Acrylic
-                && cfg.acrylic_border
-                && cfg.acrylic_border_opacity_percent > 0
-            {
-                // Direct2D centers the stroke on its path. Keep its outer edge on
-                // the pill silhouette shared by the compositor and HWND region.
+            let eff_mat = effective_material(cfg.material, acrylic_available);
+            let (border_on, border_pct) = match eff_mat {
+                GlassMaterial::Acrylic => (cfg.acrylic_border, cfg.acrylic_border_opacity_percent),
+                GlassMaterial::Solid => (cfg.solid_border, cfg.solid_border_opacity_percent),
+                GlassMaterial::LiquidGlass => (false, 0),
+            };
+            if border_on && border_pct > 0 {
                 let width = 1.25 * 96.0 / self.dpi;
                 let inset = width * 0.5;
                 let radius = (corner_r.min(pill.w * 0.5).min(pill.h * 0.5) - inset).max(0.0);
@@ -3476,10 +3462,10 @@ impl IslandRenderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                let opacity = cfg.acrylic_border_opacity_percent as f32 / 100.0;
-                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, opacity));
+                let opacity = border_pct as f32 / 100.0;
+                let c = if !cfg.is_dark_effective() && eff_mat == GlassMaterial::Solid { 0.0 } else { 1.0 };
+                self.solid_brush.SetColor(&rgba(c, c, c, opacity));
                 if let Some(geometry) = side_geometry {
-                    // The silhouette clip keeps only the inner half of this stroke.
                     dc.DrawGeometry(geometry, &self.solid_brush, width * 2.0, None);
                 } else if !side_mode {
                     dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
@@ -3495,7 +3481,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Composites a pre-rendered tightly-cropped offscreen GPU bitmap through the Gaussian blur effect.
     #[allow(clippy::too_many_arguments)]
     fn composite_blurred_bitmap(
         &self,
@@ -3550,7 +3535,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Paints the themed pill surface and optional album-cover glow.
     #[allow(clippy::too_many_arguments)]
     fn draw_pill_shell(
         &mut self,
@@ -3620,7 +3604,6 @@ impl IslandRenderer {
                 }
             }
 
-            // Optional subtle album cover ambient glow inside the pill
             if has_media && cfg.accent_from_cover && !cfg.performance_mode {
                 let [ar, ag, ab] = self.target_accent_rgb;
                 let glow_alpha = if is_dark {
@@ -3854,7 +3837,6 @@ impl IslandRenderer {
                             x: line_left,
                             y: text_cy - 8.5,
                         };
-                        // Pass 1: dimmed unsung base (reuse cached IDWriteTextLayout -> 0 DirectWrite shaping!)
                         unsafe {
                             self.solid_brush
                                 .SetColor(&rgba(tone, tone, tone, alpha * 0.42));
@@ -3874,7 +3856,6 @@ impl IslandRenderer {
                         } else {
                             draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
                         }
-                        // Pass 2: crisp bright Karaoke highlight clipped strictly to [line_left .. scan_x]
                         if scan_dx > 0.25 {
                             let sung_clip = D2D_RECT_F {
                                 left: line_left - 2.0,
@@ -3929,7 +3910,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Draws KTV-style 3-dot vocal entry countdown (`● ● ●` -> `● ● ○` -> `● ○ ○`).
     fn draw_ktv_countdown_dots(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -3944,22 +3924,17 @@ impl IslandRenderer {
         let spacing = 10.5_f32;
         let base_r = 2.6_f32;
 
-        // Dots 0, 1, 2 represent 1s, 2s, 3s remaining (extinguishing smoothly right-to-left: 3 -> 2 -> 1 -> SING)
         for i in 0..3 {
             let dot_end = (i as f32) * beat;
             let dot_start = dot_end + beat;
-            // Lit while remaining_secs > dot_end; smoothly dims during its beat or stays bright until its turn
             let (dot_alpha, scale) = if remaining_secs >= dot_start {
-                // Waiting beat (still fully lit)
                 (0.92, 1.0)
             } else if remaining_secs > dot_end {
-                // Active countdown beat: gentle rhythmic pulse then smooth fade
                 let local_p = clamp01((dot_start - remaining_secs) / beat);
                 let pulse = 1.0 + 0.16 * (1.0 - local_p).powi(2);
                 let fade = lerp(0.96, 0.24, smoothstep(0.60, 1.0, local_p));
                 (fade, pulse)
             } else {
-                // Already counted down (soft dimmed dot)
                 (0.22, 0.86)
             };
 
@@ -3980,7 +3955,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Pre-renders the blurred portion of a per-character wave onto a dedicated offscreen bitmap.
     #[allow(clippy::too_many_arguments)]
     fn render_lyric_wave_to_offscreen(
         &self,
@@ -4021,8 +3995,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Renders a staggered per-character spring ribbon (SlideWave / SlideWaveBlur) for outgoing or incoming lyrics/dots.
-    /// Returns true if at least one character or dot was drawn.
     #[allow(clippy::too_many_arguments)]
     fn draw_lyric_wave_slot(
         &self,
@@ -4055,8 +4027,6 @@ impl IslandRenderer {
                 let scan_dx = karaoke_scan
                     .map(|(u16_s, u16_e, frac)| cache.x_for_utf16_scan(u16_s, u16_e, frac));
 
-                // Batch-render any settled incoming prefix (dy == 0, alpha == 1, blur == 0) in 1 single
-                // cached `DrawTextLayout` call instead of 30-50 separate per-character DrawText calls!
                 let mut loop_start = 0usize;
                 if !is_outgoing && !matches!(pass, WaveBlurPass::BlurOnly) {
                     if let Some(ref line_layout) = cache.line_layout {
@@ -4325,8 +4295,6 @@ impl IslandRenderer {
             let Ok(output) = effect.GetOutput() else {
                 return false;
             };
-            // Restrict Gaussian blur shader dispatch strictly to the active lyric width
-            // instead of blurring the entire power-of-two backing bitmap.
             let src_rect = D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
@@ -4395,7 +4363,6 @@ impl IslandRenderer {
             0.0
         };
 
-        // Compact-only real-time synced lyric / KTV countdown (NEVER shown in expanded state!)
         if compact_lyric_alpha > 0.01 {
             let lane_left = header.art.x + header.art.w + LYRIC_GAP_LEFT;
             let lane_right = if cfg.show_visualizer {
@@ -4404,7 +4371,6 @@ impl IslandRenderer {
                 pill.x + pill.w - LYRIC_GAP_RIGHT_PLAIN
             };
             if lane_right > lane_left + 1.0 {
-                // Keep soft blur halo strictly between album art and visualizer
                 let clip_left = header.art.x + header.art.w + 1.5;
                 let clip_right = if cfg.show_visualizer {
                     header.visualizer.x - 1.5
@@ -4438,9 +4404,6 @@ impl IslandRenderer {
             }
         }
 
-        // Song title:
-        // Lock expanded title's DirectWrite layout box to the CONSTANT settled `expanded_title_lane`
-        // so spring bounce/overshoot NEVER flip-flops "..." truncation ("一二三四" <-> "一二三...").
         let title_str = media.title.trim();
         if !title_str.is_empty() && header.title.w > 0.0 {
             let expanded_layout_w = header.expanded_title_lane / 1.2;
@@ -4485,8 +4448,6 @@ impl IslandRenderer {
                     }
                 }
             } else {
-                // Non-lyric mode: crossfade compact full title <-> fixed-width expanded title if title
-                // overflows expanded lane, eliminating any mid-morph ellipsis flip-flop.
                 let will_ellipsize_in_expanded = self.cached_title_text == title_str
                     && self.cached_title_width * 1.2 > header.expanded_title_lane - 1.0;
                 let scale = header.title_scale;
@@ -4684,7 +4645,6 @@ impl IslandRenderer {
                 let is_promote = lyrics.outgoing_secondary.is_some()
                     && matches!(lyrics.current, LyricContent::Text(cur) if lyrics.outgoing_secondary == Some(cur));
                 if is_promote {
-                    // Classic carousel: old Line 1 exits UP; old Line 2 glides UP into Line 1 with silky GPU font-scale morph; new Line 2 enters from below!
                     if let LyricContent::Text(out_txt) = lyrics.outgoing {
                         let out_a = 0.97 * alpha * (1.0 - smoothstep(0.0, 0.55, s));
                         self.draw_dual_text_scaled(
@@ -4712,7 +4672,6 @@ impl IslandRenderer {
                         );
                     }
                 } else {
-                    // Translation pair carousel: outgoing (L1, L2) glides UP, incoming (L1, L2) glides UP from below
                     let out_a = alpha * (1.0 - smoothstep(0.0, 0.60, s));
                     let in_a = alpha * smoothstep(0.12, 0.85, s);
                     let out_dy = -13.0 * s;
@@ -4743,7 +4702,6 @@ impl IslandRenderer {
                     }
                 }
             } else if lyrics.transitioning {
-                // Non-carousel transition modes in dual-line layout
                 if let LyricContent::Text(out_txt) = lyrics.outgoing {
                     self.draw_dual_text_scaled(
                         dc, out_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha * kin_out.alpha,
@@ -5154,7 +5112,6 @@ impl IslandRenderer {
         let icon_hex = if is_dark { 0xF4F4F5 } else { 0x18181B };
 
         if !media.has_session {
-            // --- Expanded Idle Quick Card (adaptive width for Xiaoyu so both lines never truncate) ---
             if let Some(xy) = xiaoyu {
                 let headline = xy
                     .expanded_greeting
@@ -5178,7 +5135,6 @@ impl IslandRenderer {
                     );
                 } else {
                     let subline = current_xiaoyu_subline(cfg.use_24h_time);
-                    // Lock text layout lane to target expanded width so spring bounce never triggers `...`
                     let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
                     let text_left = pill.x + 78.0;
                     let text_right = text_left + locked_lane_w;
@@ -5235,7 +5191,6 @@ impl IslandRenderer {
             let mut sb = self.layout.btn_settings;
             sb.x += slide_dx;
             unsafe {
-                // Icon-only circular settings button on right
                 let bg_a = match (
                     hover == HitTarget::BtnSettings,
                     pressed == HitTarget::BtnSettings,
@@ -5324,7 +5279,6 @@ impl IslandRenderer {
             },
         );
 
-        // 4. Interactive Timeline Progress Bar + Timestamps
         let pb = shift(self.layout.progress_bar);
         let has_timeline = media.has_timeline();
         let can_seek = has_timeline && media.can_seek;
@@ -5454,7 +5408,6 @@ impl IslandRenderer {
             draw_text(dc, right_s, right_format, right_label, &self.solid_brush);
         }
 
-        // 5. Transport Buttons: Previous | Play/Pause | Next
         self.draw_transport_button(
             dc,
             shift(self.layout.btn_prev),
@@ -5575,7 +5528,6 @@ impl IslandRenderer {
         }
     }
 
-    /// Draws 5 real-time WASAPI FFT sampled frequency bars (left = lowest bass, right = highest treble).
     #[allow(clippy::too_many_arguments)]
     fn draw_visualizer(
         &self,
@@ -5729,7 +5681,6 @@ fn current_local_time_strings(
     )
 }
 
-/// Clean non-duplicated local date + weekday + clock subline for Xiaoyu's expanded idle card.
 pub(super) fn current_xiaoyu_subline(use_24h: bool) -> String {
     let st = unsafe { GetLocalTime() };
     let week = match st.wDayOfWeek {

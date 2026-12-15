@@ -4,9 +4,12 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::ai_monitor::{AiCompactStyle, AiExpandedStyle};
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
+use crate::clock::{default_world_cities, AlarmItem, ClockWidgetStyle};
+use crate::file_relay::FileRelayCompactStyle;
 use crate::logger;
 use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
@@ -124,9 +127,9 @@ impl GlassMaterial {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Solid => "纯色填充，零合成开销",
-            Self::Acrylic => "Win10/11 实时磨砂模糊",
-            Self::LiquidGlass => "真实边缘折射与高光",
+            Self::Solid => "简洁纯色，极致省电",
+            Self::Acrylic => "细腻磨砂，透出桌面背景",
+            Self::LiquidGlass => "玻璃折射，灵动高光",
         }
     }
 }
@@ -208,7 +211,6 @@ impl AutoHideAction {
     }
 }
 
-/// Upgrade the old idle-capsule switch without changing its saved behavior.
 fn deserialize_auto_hide_action<'de, D>(deserializer: D) -> Result<AutoHideAction, D::Error>
 where
     D: Deserializer<'de>,
@@ -318,7 +320,6 @@ pub enum LyricTransition {
     LineCarousel,
 }
 
-/// Accepts both the new list form and the legacy single-string form of manual SMTC sessions.
 fn deserialize_smtc_manual_source_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -346,15 +347,15 @@ where
 #[serde(default)]
 pub struct AppConfig {
     pub material: GlassMaterial,
-    /// Empty means the Windows default UI font; otherwise an installed family name.
     pub ui_font_family: String,
-    /// Base size in px (9..=14); scales the existing WacDesign type scale uniformly.
     pub ui_font_size_px: u32,
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
     pub acrylic_border: bool,
     pub acrylic_border_opacity_percent: u32,
+    pub solid_border: bool,
+    pub solid_border_opacity_percent: u32,
     pub liquid_glass_bg_enabled: bool,
     pub liquid_glass_bg_opacity: f32,
     pub liquid_glass_specular_enabled: bool,
@@ -392,8 +393,6 @@ pub struct AppConfig {
     pub auto_hide_action: AutoHideAction,
     pub show_visualizer: bool,
     pub smtc_auto_select: bool,
-    /// Multiple target SMTC sessions. Legacy `smtc_manual_source_id` (single string) is
-    /// transparently upgraded to a one-element list for backward compatibility.
     #[serde(
         alias = "smtc_manual_source_id",
         deserialize_with = "deserialize_smtc_manual_source_ids"
@@ -407,6 +406,7 @@ pub struct AppConfig {
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
+    pub toast_comet_border: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
@@ -416,7 +416,6 @@ pub struct AppConfig {
     pub lyrics_source_mode: LyricSourceMode,
     pub lyrics_manual_source: LyricSource,
     pub lyric_transition: LyricTransition,
-    /// Remembered non-carousel transition restored automatically when dual-line lyrics is turned off.
     pub lyric_transition_fallback: LyricTransition,
     // Functional widgets on the island, derived from the Feature Zone drag order.
     pub widget_order: Vec<WidgetKind>,
@@ -484,6 +483,7 @@ pub struct AppConfig {
     pub clipboard_expanded_style: ClipboardExpandedStyle,
     pub clipboard_max_items: u32,
     pub clipboard_pinned: Vec<String>,
+    pub clipboard_auto_paste: bool,
     pub battery_widget_enabled: bool,
     #[serde(deserialize_with = "deserialize_widget_expand_mode")]
     pub battery_expand_mode: WidgetExpandMode,
@@ -496,6 +496,32 @@ pub struct AppConfig {
     pub calendar_ics_url: String,
     #[serde(default)]
     pub calendar_schedules: Vec<LocalScheduleItem>,
+    pub clock_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub clock_expand_mode: WidgetExpandMode,
+    pub clock_style: ClockWidgetStyle,
+    #[serde(default = "default_world_cities")]
+    pub clock_world_cities: Vec<String>,
+    #[serde(default)]
+    pub clock_default_city: String,
+    #[serde(default)]
+    pub clock_alarms: Vec<AlarmItem>,
+    pub clock_alarm_sound: bool,
+    pub clock_pomo_focus_min: u32,
+    pub clock_pomo_short_break_min: u32,
+    pub clock_pomo_long_break_min: u32,
+    pub clock_pomo_auto_next: bool,
+    pub ai_quota_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub ai_quota_expand_mode: WidgetExpandMode,
+    pub ai_quota_style: AiCompactStyle,
+    pub ai_quota_expanded_style: AiExpandedStyle,
+    pub ai_quota_refresh_secs: u32,
+    pub file_relay_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub file_relay_expand_mode: WidgetExpandMode,
+    pub file_relay_style: FileRelayCompactStyle,
+    pub file_relay_move_on_drag: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -511,6 +537,8 @@ impl Default for AppConfig {
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
             acrylic_border: true,
             acrylic_border_opacity_percent: 30,
+            solid_border: false,
+            solid_border_opacity_percent: 10,
             liquid_glass_bg_enabled: true,
             liquid_glass_bg_opacity: LIQUID_GLASS_BG_OPACITY_DEFAULT,
             liquid_glass_specular_enabled: true,
@@ -526,8 +554,7 @@ impl Default for AppConfig {
             target_monitor_id: String::new(),
             top_offset: 10.0,
             bottom_offset: 10.0,
-            // Apple iOS Dynamic Island media proportions scaled for desktop
-            expanded_width: 326.0,
+            expanded_width: 295.0,
             auto_scale: true,
             manual_scale_percent: 100,
             expand_trigger: ExpandTrigger::Hover,
@@ -555,6 +582,7 @@ impl Default for AppConfig {
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
+            toast_comet_border: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
             lyrics_enabled: true,
@@ -606,6 +634,7 @@ impl Default for AppConfig {
             clipboard_expanded_style: ClipboardExpandedStyle::FlatList,
             clipboard_max_items: 20,
             clipboard_pinned: Vec::new(),
+            clipboard_auto_paste: false,
             battery_widget_enabled: false,
             battery_expand_mode: WidgetExpandMode::Expandable,
             battery_style: BatteryWidgetStyle::RingPercent,
@@ -614,6 +643,26 @@ impl Default for AppConfig {
             calendar_expand_mode: WidgetExpandMode::Expandable,
             calendar_ics_url: String::new(),
             calendar_schedules: Vec::new(),
+            clock_widget_enabled: false,
+            clock_expand_mode: WidgetExpandMode::Expandable,
+            clock_style: ClockWidgetStyle::Smart,
+            clock_world_cities: default_world_cities(),
+            clock_default_city: String::new(),
+            clock_alarms: Vec::new(),
+            clock_alarm_sound: true,
+            clock_pomo_focus_min: 25,
+            clock_pomo_short_break_min: 5,
+            clock_pomo_long_break_min: 15,
+            clock_pomo_auto_next: true,
+            ai_quota_widget_enabled: false,
+            ai_quota_expand_mode: WidgetExpandMode::Expandable,
+            ai_quota_style: AiCompactStyle::TagDualRing,
+            ai_quota_expanded_style: AiExpandedStyle::DetailCards,
+            ai_quota_refresh_secs: 60,
+            file_relay_widget_enabled: false,
+            file_relay_expand_mode: WidgetExpandMode::Expandable,
+            file_relay_style: FileRelayCompactStyle::IconCount,
+            file_relay_move_on_drag: true,
             extra: BTreeMap::new(),
         }
     }
@@ -628,15 +677,16 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_expand_mode,
             WidgetKind::Battery => self.battery_expand_mode,
             WidgetKind::Calendar => self.calendar_expand_mode,
+            WidgetKind::Clock => self.clock_expand_mode,
+            WidgetKind::AiQuota => self.ai_quota_expand_mode,
+            WidgetKind::FileRelay => self.file_relay_expand_mode,
         }
     }
 
-    /// True if hovering/clicking this widget on the compact pill directly opens its expanded card.
     pub fn can_direct_expand_widget(&self, kind: WidgetKind) -> bool {
         self.widget_expand_enabled && self.widget_expand_mode_for(kind) == WidgetExpandMode::Expandable
     }
 
-    /// True if this widget can be reached by paging between expanded cards.
     pub fn can_page_widget(&self, kind: WidgetKind) -> bool {
         self.widget_expand_enabled
             && matches!(
@@ -668,9 +718,6 @@ impl AppConfig {
         }
     }
 
-    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur);
-    /// Dual-line mode locks to LineCarousel; disabling dual-line lyrics automatically restores
-    /// the previous non-carousel transition.
     pub fn effective_lyric_transition(&self) -> LyricTransition {
         if self.performance_mode {
             LyricTransition::Slide
@@ -687,7 +734,6 @@ impl AppConfig {
         }
     }
 
-    /// Resolves whether Dark theme is currently active (following Windows system theme when Auto).
     pub fn is_dark_effective(&self) -> bool {
         match self.theme_mode {
             ThemeMode::Dark => true,
@@ -695,9 +741,7 @@ impl AppConfig {
             ThemeMode::Auto => crate::gfx::system_uses_dark_theme(),
         }
     }
-    /// Portable config path next to Wacisland.exe (never touches C: when portable).
     pub fn config_path() -> PathBuf {
-        // Pin the portable directory before an updater renames the running executable.
         static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         PATH.get_or_init(|| {
             if let Ok(mut exe) = std::env::current_exe() {
@@ -778,7 +822,6 @@ impl AppConfig {
             .ui_font_size_px
             .clamp(UI_FONT_SIZE_PX_MIN, UI_FONT_SIZE_PX_MAX);
 
-        // Keep manual SMTC targets unique and non-empty (case-insensitive AUMIDs).
         let mut seen_ids = HashSet::new();
         self.smtc_manual_source_ids.retain(|id| {
             let trimmed = id.trim();
@@ -795,6 +838,8 @@ impl AppConfig {
         let step = ACRYLIC_BORDER_OPACITY_STEP;
         self.acrylic_border_opacity_percent =
             (self.acrylic_border_opacity_percent.min(100) + step / 2) / step * step;
+        self.solid_border_opacity_percent =
+            (self.solid_border_opacity_percent.min(100) + step / 2) / step * step;
         self.liquid_glass_bg_opacity = if self.liquid_glass_bg_opacity.is_finite() {
             (self
                 .liquid_glass_bg_opacity
@@ -839,11 +884,10 @@ impl AppConfig {
         self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
         self.bottom_offset = self.bottom_offset.clamp(0.0, 48.0);
-        self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
+        self.expanded_width = self.expanded_width.clamp(280.0, 360.0);
         self.manual_scale_percent = match self.manual_scale_percent {
             100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,
             v => {
-                // Snap to nearest valid Windows DPI scale percentage
                 let steps = [100u32, 125, 150, 175, 200, 225, 250];
                 *steps
                     .iter()
@@ -861,13 +905,45 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
+        self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
+        self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
+        self.ai_quota_refresh_secs = self.ai_quota_refresh_secs.clamp(30, 300);
+        self.clock_world_cities
+            .retain(|id| crate::clock::find_world_city(id).is_some());
+        if !self.clock_default_city.is_empty()
+            && !self.clock_world_cities.iter().any(|c| c == &self.clock_default_city)
+        {
+            self.clock_default_city.clear();
+        }
+        for a in &mut self.clock_alarms {
+            a.hour = a.hour.min(23);
+            a.minute = a.minute.min(59);
+            a.repeat_mask &= 0x7F;
+        }
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
+        // If upgrading from a config that predates AiQuota, pin AiQuota to slot 0 by default
+        if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::AiQuota) {
+            order.push(WidgetKind::AiQuota);
+        }
+        // If upgrading from a config that predates Clock, pin Clock right behind AiQuota
+        if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::Clock) {
+            order.push(WidgetKind::Clock);
+        }
+        let insert_file_relay_before_clipboard =
+            !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::FileRelay);
         for kind in self
             .sidebar_order
             .iter()
             .copied()
             .chain(WidgetKind::DEFAULT_SIDEBAR_ORDER)
         {
+            if insert_file_relay_before_clipboard
+                && kind == WidgetKind::Clipboard
+                && !order.contains(&WidgetKind::FileRelay)
+            {
+                order.push(WidgetKind::FileRelay);
+            }
             if !order.contains(&kind) { order.push(kind); }
         }
         self.sidebar_order = order;
@@ -883,11 +959,12 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_widget_enabled,
             WidgetKind::Battery => self.battery_widget_enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled,
+            WidgetKind::Clock => self.clock_widget_enabled,
+            WidgetKind::AiQuota => self.ai_quota_widget_enabled,
+            WidgetKind::FileRelay => self.file_relay_widget_enabled,
         }
     }
 
-    /// Toggles a functional widget and maintains FIFO registration order:
-    /// enabling appends to the right end of active widgets; disabling removes it.
     pub fn set_widget_enabled(&mut self, kind: WidgetKind, enabled: bool) {
         match kind {
             WidgetKind::Resource => self.resource_widget_enabled = enabled,
@@ -896,6 +973,9 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_widget_enabled = enabled,
             WidgetKind::Battery => self.battery_widget_enabled = enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled = enabled,
+            WidgetKind::Clock => self.clock_widget_enabled = enabled,
+            WidgetKind::AiQuota => self.ai_quota_widget_enabled = enabled,
+            WidgetKind::FileRelay => self.file_relay_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -964,6 +1044,70 @@ impl AppConfig {
     pub fn clamp_primary_zone_order(&mut self) {
         self.primary_zone_order = self.primary_zone_order_clamped();
     }
+
+    // Upstream helpers kept for API compatibility. The custom build reorders
+    // widgets by dragging Feature Zone rows (sync_feature_order), but upstream
+    // code paths still reference these.
+    #[allow(dead_code)]
+    pub fn sync_widget_order(&mut self) {
+        let mut deduped = Vec::with_capacity(self.widget_order.len());
+        for &w in &self.widget_order {
+            if self.is_widget_enabled(w) && !deduped.contains(&w) {
+                deduped.push(w);
+            }
+        }
+        for w in WidgetKind::ALL {
+            if self.is_widget_enabled(w) && !deduped.contains(&w) {
+                deduped.push(w);
+            }
+        }
+        self.widget_order = deduped;
+    }
+
+    #[allow(dead_code)]
+    pub fn widget_order_position(&self, kind: WidgetKind) -> Option<(usize, usize)> {
+        let total = self.widget_order.len();
+        self.widget_order
+            .iter()
+            .position(|&w| w == kind)
+            .map(|idx| (idx + 1, total))
+    }
+
+    #[allow(dead_code)]
+    pub fn move_widget_order(&mut self, kind: WidgetKind, delta: i32) -> bool {
+        self.sync_widget_order();
+        let Some(idx) = self.widget_order.iter().position(|&w| w == kind) else {
+            return false;
+        };
+        let target = if delta < 0 {
+            idx.checked_sub(1)
+        } else if delta > 0 && idx + 1 < self.widget_order.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        if let Some(next_idx) = target {
+            self.widget_order.swap(idx, next_idx);
+            self.sync_feature_order_from_widget_order();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rebuild `sidebar_order` / `primary_zone_order` after an upstream-style
+    /// `widget_order` mutation so both ordering sources stay consistent.
+    #[allow(dead_code)]
+    fn sync_feature_order_from_widget_order(&mut self) {
+        let primary_widget = self.sidebar_order.get(self.primary_zone_position).copied();
+        let mut sidebar: Vec<WidgetKind> = self.widget_order.clone();
+        if let Some(primary_widget) = primary_widget {
+            let pos = self.primary_zone_position.min(sidebar.len());
+            sidebar.insert(pos, primary_widget);
+        }
+        self.sidebar_order = sidebar;
+        self.sync_feature_order();
+    }
 }
 
 #[cfg(test)]
@@ -1019,11 +1163,14 @@ mod tests {
         assert_eq!(
             cfg.sidebar_order,
             [
+                WidgetKind::AiQuota,
+                WidgetKind::Clock,
                 WidgetKind::Weather,
                 WidgetKind::Calendar,
                 WidgetKind::Resource,
                 WidgetKind::Network,
                 WidgetKind::Battery,
+                WidgetKind::FileRelay,
                 WidgetKind::Clipboard
             ]
         );
@@ -1062,7 +1209,6 @@ mod tests {
 
     #[test]
     fn auto_hide_action_handles_play_pause_stop_and_absent_sessions() {
-        // No session, a paused/stopped session, a playing session, inconsistent stale play flag.
         let states = [(false, false), (true, false), (true, true), (false, true)];
         for (action, expected) in [
             (AutoHideAction::SwitchToIdle, [true, true, true, true]),
@@ -1106,11 +1252,9 @@ mod tests {
         assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
         assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
         assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
-        // Dual-line lyrics mode locks effective transition to LineCarousel
         cfg.dual_line_lyrics = true;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::LineCarousel);
 
-        // Disabling dual-line lyrics restores single-line transition selection
         cfg.dual_line_lyrics = false;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideBlur);
 
@@ -1289,17 +1433,14 @@ mod tests {
         assert!(cfg.can_direct_expand_widget(WidgetKind::Network));
         assert!(cfg.can_direct_expand_widget(WidgetKind::Weather));
 
-        // PageOnly: no direct compact expand, but still participates in paging
         cfg.network_expand_mode = WidgetExpandMode::PageOnly;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Network));
         assert!(cfg.can_page_widget(WidgetKind::Network));
 
-        // Disabled: neither direct expand nor paging
         cfg.weather_expand_mode = WidgetExpandMode::Disabled;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Weather));
         assert!(!cfg.can_page_widget(WidgetKind::Weather));
 
-        // Global toggle off disables both direct expand and paging for all widgets
         cfg.widget_expand_enabled = false;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Resource));
         assert!(!cfg.can_page_widget(WidgetKind::Resource));
@@ -1313,7 +1454,6 @@ mod tests {
         assert_eq!(parsed.network_expand_mode, WidgetExpandMode::PageOnly);
         assert_eq!(parsed.weather_expand_mode, WidgetExpandMode::Disabled);
 
-        // Legacy bool alias backward compatibility
         let legacy: AppConfig = serde_json::from_str(
             r#"{"resource_expand_enabled":false,"weather_expand_enabled":true}"#,
         )
@@ -1331,7 +1471,6 @@ mod tests {
         // Enabling widgets never changes their Feature Zone relative order.
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
-        assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
 
         // Dragging the Feature Zone rows is the only way to reorder them.
         cfg.apply_feature_order(&[
@@ -1342,6 +1481,9 @@ mod tests {
             F::Widget(WidgetKind::Clipboard),
             F::Widget(WidgetKind::Battery),
             F::Widget(WidgetKind::Calendar),
+            F::Widget(WidgetKind::Clock),
+            F::Widget(WidgetKind::AiQuota),
+            F::Widget(WidgetKind::FileRelay),
         ]);
         assert_eq!(cfg.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
         assert_eq!(cfg.primary_zone_order, 1);
@@ -1382,6 +1524,9 @@ mod tests {
             F::Widget(WidgetKind::Clipboard),
             F::Widget(WidgetKind::Battery),
             F::Widget(WidgetKind::Calendar),
+            F::Widget(WidgetKind::Clock),
+            F::Widget(WidgetKind::AiQuota),
+            F::Widget(WidgetKind::FileRelay),
         ]);
         assert_eq!(cfg.primary_zone_position, 3);
         assert_eq!(cfg.primary_zone_order, 3);

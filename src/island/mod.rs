@@ -1,6 +1,6 @@
 mod region;
 pub mod renderer;
-mod side;
+pub(crate) mod side;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use crate::config::{
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine, LiquidGlassStyle};
 use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
+use crate::weather_vfx::gpu::WeatherVfxEngine;
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -117,9 +118,12 @@ pub enum IslandEvent {
     SelectSession(String),
     SaveClipboardPinned(Vec<String>),
     ToggleCalendarDone { id: u64, date_key: String },
+    SaveClockAlarms(Vec<crate::clock::AlarmItem>),
+    SaveClockWorldCities(Vec<String>),
+    SaveClockDefaultCity(String),
+    SetAiExpandedStyle(crate::ai_monitor::AiExpandedStyle),
 }
 
-/// Unified expanded page order across Media sessions, Idle card, and expandable functional widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ExpandedPage {
     MediaSession(String),
@@ -315,7 +319,6 @@ impl SessionPager {
         wait_for_media_swap: bool,
     ) {
         let norm_dir = if dir >= 0 { 1 } else { -1 };
-        // Freeze the currently displayed session & target so updates never flash prematurely.
         if self.outgoing.is_none() {
             self.outgoing = Some(Arc::new(current.clone()));
         }
@@ -378,7 +381,6 @@ impl SessionPager {
                 self.elapsed += dt;
                 if self.elapsed < Self::WINDUP_SECS {
                     let u = (self.elapsed / Self::WINDUP_SECS).clamp(0.0, 1.0);
-                    // Light reverse wind-up: Next (+1) pulls right (+3.2px), Prev (-1) pulls left (-3.2px)
                     self.slide_spring.value = sign * Self::WINDUP_PX * (u * std::f32::consts::FRAC_PI_2).sin();
                     self.opacity = 1.0;
                     self.blur_pulse = 0.0;
@@ -392,7 +394,6 @@ impl SessionPager {
                 self.elapsed += dt;
                 let u = (self.elapsed / Self::EXIT_SECS).clamp(0.0, 1.0);
                 let ease_in = u * u;
-                // Slide smoothly from +3.2*sign out to -42.0*sign while fading to 0.0
                 self.slide_spring.value =
                     sign * (Self::WINDUP_PX + (-Self::EXIT_PX - Self::WINDUP_PX) * ease_in);
                 self.opacity = (1.0 - u).clamp(0.0, 1.0);
@@ -413,7 +414,6 @@ impl SessionPager {
                         .is_none_or(|old| !live.app_id.eq_ignore_ascii_case(&old.app_id));
                 self.elapsed += dt;
                 if swapped || self.elapsed >= Self::MAX_WAIT_SWAP_SECS {
-                    // Invisible handoff: commit new target & drop frozen outgoing snapshot
                     self.committed_target = self.pending_target.take();
                     self.outgoing = None;
                     self.outgoing_target = None;
@@ -483,9 +483,9 @@ pub struct IslandWindow {
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
     toast_comet: ToastCometRenderer,
+    weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
 
-    // Spring physics state
     width_spring: Spring,
     width_approaching_from_above: bool,
     height_spring: Spring,
@@ -497,7 +497,6 @@ pub struct IslandWindow {
     last_track_revision: Option<u64>,
     motion_enabled: bool,
 
-    // Interaction state
     pub expanded: bool,
     pub is_visible: bool,
     fullscreen_blocked: bool,
@@ -512,12 +511,7 @@ pub struct IslandWindow {
     pointer_inside_pill: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
-    /// Screen-space bounding rect of the compact pill at the instant of expansion.
-    /// When compact width > expanded width (e.g. long synced lyrics), keeps `Leave`-collapse
-    /// from firing while the cursor remains on the compact wing that triggered expansion.
     expand_hover_bridge: Option<RECT>,
-    /// Screen-space cursor position recorded when collapsing, preventing a wider compact pill
-    /// growing back over a stationary cursor from re-triggering hover-expand.
     collapse_cursor_anchor: Option<(i32, i32)>,
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
@@ -528,7 +522,6 @@ pub struct IslandWindow {
     region_buffer: Vec<RECT>,
     side_outline: Option<(SideShape, ID2D1Geometry)>,
 
-    // Frame timing & live FPS telemetry
     last_frame_at: Instant,
     trim_after: Option<Instant>,
     frame_timer_ms: u32,
@@ -554,7 +547,6 @@ pub struct IslandWindow {
     banner_fade_from: f32,
     banner_expires_at: Option<Instant>,
 
-    // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
     lyric_track_rev: u64,
     lyric_track_key: String,
@@ -586,10 +578,21 @@ pub struct IslandWindow {
     calendar_view_ym: (i32, u8),
     calendar_selected_ymd: (i32, u8, u8),
     calendar_scroll: usize,
+    clock_tab: crate::clock::ClockTab,
+    clock_scroll: usize,
+    clock_city_picker: bool,
+    clock_alarm_editor: Option<crate::widgets::ClockAlarmEditor>,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
     pending_expand_target: crate::widgets::ExpandedTarget,
+    drop_target: Option<crate::drop::DropTargetGuard>,
+    drop_queue: crate::drop::DropQueue,
+    drop_router: crate::drop::DropRouter,
+    file_relay_store: crate::file_relay::FileRelayStore,
+    file_relay_scroll: usize,
+    file_relay_drag_press: Option<(i32, i32, Vec<std::path::PathBuf>)>,
+    file_relay_was_expanded: bool,
 }
 
 impl IslandWindow {
@@ -705,8 +708,18 @@ impl IslandWindow {
                 }
             }
 
-            // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, hover/leave/outside-click handling)
             SetTimer(hwnd, TIMER_CURSOR_POLL_ID, 20, None);
+
+            let (drop_target, drop_queue) = match crate::drop::DropTargetGuard::register(hwnd) {
+                Ok((guard, queue)) => {
+                    logger::info("DROP", "Island OLE IDropTarget registered");
+                    (Some(guard), queue)
+                }
+                Err(err) => {
+                    logger::warn("DROP", &format!("Could not register OLE IDropTarget: {err}"));
+                    (None, crate::drop::DropQueue::default())
+                }
+            };
 
             logger::info(
                 "ISLAND",
@@ -763,6 +776,7 @@ impl IslandWindow {
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
                 toast_comet: ToastCometRenderer::new(),
+                weather_vfx: WeatherVfxEngine::new(),
                 capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
                 width_approaching_from_above: false,
@@ -859,10 +873,21 @@ impl IslandWindow {
                     (y, m, d)
                 },
                 calendar_scroll: 0,
+                clock_tab: crate::clock::ClockTab::WorldClock,
+                clock_scroll: 0,
+                clock_city_picker: false,
+                clock_alarm_editor: None,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
                 pending_expand_target: crate::widgets::ExpandedTarget::Base,
+                drop_target,
+                drop_queue,
+                drop_router: crate::drop::DropRouter::default(),
+                file_relay_store: crate::file_relay::FileRelayStore::default(),
+                file_relay_scroll: 0,
+                file_relay_drag_press: None,
+                file_relay_was_expanded: false,
             })
         }
     }
@@ -891,7 +916,6 @@ impl IslandWindow {
             if cfg.toast_enabled {
                 crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
             }
-            let now = Instant::now();
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -908,9 +932,48 @@ impl IslandWindow {
                 avatar: None,
                 avatar_circle: false,
                 app_icon: None,
-                received_at: now,
             });
         }
+    }
+
+    fn dispatch_due_clock_alerts(&mut self, cfg: &AppConfig) {
+        if !cfg.clock_widget_enabled {
+            return;
+        }
+        if self.widget_monitor.take_clock_chime() && cfg.clock_alarm_sound {
+            let snd = if cfg.toast_sound == crate::config::ToastSound::Mute {
+                crate::config::ToastSound::Crisp
+            } else {
+                cfg.toast_sound
+            };
+            let vol = cfg.toast_volume_percent.max(55);
+            crate::toast::play_toast_sound(snd, vol);
+        }
+        if let Some((title, detail)) = self.widget_monitor.take_clock_toast() {
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(2);
+            let ck = &self.widget_monitor.snapshot().clock;
+            self.show_toast(ToastNotification {
+                id,
+                aumid: String::new(),
+                launch: String::new(),
+                activation_type: String::new(),
+                app_name: "时钟计时".to_string(),
+                title,
+                body: detail,
+                time_label: format!("{:02}:{:02}", ck.local_hour, ck.local_minute),
+                avatar: None,
+                avatar_circle: false,
+                app_icon: None,
+            });
+            self.dirty = true;
+        }
+    }
+
+    pub fn take_clock_disable_alarm_ids(&mut self) -> Vec<u64> {
+        self.widget_monitor.take_clock_disable_alarm_ids()
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
@@ -933,9 +996,8 @@ impl IslandWindow {
         self.pressed_target = HitTarget::None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
-        // Live volume updates must not restart the transition on every notch.
         let volume_update = matches!((&self.active_banner, &banner),
-            (Some(Banner::System(old)), Banner::System(new)) if old.kind == crate::system_events::NoticeKind::Volume && new.kind == old.kind);
+            (Some(Banner::System(old)), Banner::System(new)) if matches!(old.kind, crate::system_events::NoticeKind::Volume | crate::system_events::NoticeKind::Brightness) && new.kind == old.kind);
         if volume_update && self.banner_phase != 1 {
             self.banner_expires_at=Some(Instant::now()+Duration::from_millis(banner.duration_ms()));
             self.banner_min_width=minimum;
@@ -979,9 +1041,6 @@ impl IslandWindow {
         if !cfg.clipboard_widget_enabled {
             return false;
         }
-        // Windows Win+V history service (`cbdhsvc`) often commits the newly copied item
-        // 100-350ms AFTER `WM_CLIPBOARDUPDATE` fires. Schedule an automatic one-shot resync
-        // so the compact island count updates immediately without needing to open the card!
         self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
         if self
             .clipboard_store
@@ -1003,7 +1062,110 @@ impl IslandWindow {
         }
     }
 
-    /// Wheel scrolls clipboard/battery content first; on other expanded pages it drives
+    #[allow(dead_code)]
+    pub fn register_drop_handler(&mut self, handler: Box<dyn crate::drop::DropHandler>) {
+        self.drop_router.register(handler);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_drag_hovering(&self) -> bool {
+        self.drop_router.is_hovering()
+    }
+
+    pub fn on_file_drop_message(&mut self, cfg: &AppConfig) {
+        let was_hovering = self.drop_router.is_hovering();
+        let unhandled = self.drop_router.dispatch(&self.drop_queue);
+        let now_hovering = self.drop_router.is_hovering();
+        if self.file_relay_store.set_drag_hovering(now_hovering) {
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+            self.dirty = true;
+        }
+        if now_hovering && !was_hovering && cfg.file_relay_widget_enabled && !cfg.island_position.is_side() {
+            self.expanded_target =
+                crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+            self.set_expanded(true);
+            self.dirty = true;
+        }
+        let mut dropped_any = false;
+        for payload in unhandled {
+            if cfg.file_relay_widget_enabled {
+                let added = self.file_relay_store.add_paths(&payload.paths);
+                if added > 0 || !self.file_relay_store.is_empty() {
+                    dropped_any = true;
+                }
+                logger::info(
+                    "DROP",
+                    &format!(
+                        "FileRelay staged {} new path(s) (total={})",
+                        added,
+                        self.file_relay_store.len()
+                    ),
+                );
+            } else {
+                logger::info(
+                    "DROP",
+                    &format!(
+                        "Dropped {} path(s) onto island (FileRelay disabled)",
+                        payload.paths.len()
+                    ),
+                );
+            }
+        }
+        if dropped_any {
+            self.file_relay_scroll = 0;
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+            if !cfg.island_position.is_side() {
+                self.expanded_target =
+                    crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+                self.set_expanded(true);
+            }
+            self.dirty = true;
+        } else if now_hovering != was_hovering {
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_file_drag_out_finished(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        action: crate::drop::DropAction,
+    ) {
+        self.file_relay_drag_press = None;
+        self.pressed_target = HitTarget::None;
+        let mut changed = false;
+        if action == crate::drop::DropAction::Move {
+            if self.file_relay_store.remove_paths(paths) > 0 {
+                changed = true;
+            }
+        }
+        if self.file_relay_store.prune_missing() {
+            changed = true;
+        }
+        if changed {
+            let rows = (self.file_relay_store.len() + 3) / 4;
+            let max_scroll = rows.saturating_sub(2);
+            self.file_relay_scroll = self.file_relay_scroll.min(max_scroll);
+            if self.file_relay_store.is_empty() {
+                self.renderer.release_file_relay_icons();
+            }
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+            self.dirty = true;
+        }
+    }
+
+    fn is_file_relay_sticky_expanded(&self, cfg: &AppConfig) -> bool {
+        self.expanded
+            && cfg.file_relay_widget_enabled
+            && !cfg.island_position.is_side()
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
+            && (!self.file_relay_store.is_empty() || self.drop_router.is_hovering())
+    }
+
+    /// Wheel scrolls widget content first; on other expanded pages it drives
     /// the same pager as the on-island arrows (down = next/right, up = previous/left).
     pub fn on_mouse_wheel(
         &mut self,
@@ -1011,6 +1173,22 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
+        if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
+        {
+            let max_s = self.renderer.layout.file_relay_layout.max_scroll;
+            let next = if delta < 0 {
+                (self.file_relay_scroll + 1).min(max_s)
+            } else {
+                self.file_relay_scroll.saturating_sub(1)
+            };
+            if next != self.file_relay_scroll {
+                self.file_relay_scroll = next;
+                self.dirty = true;
+            }
+            return IslandEvent::None;
+        }
         if self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
@@ -1058,6 +1236,63 @@ impl IslandWindow {
                 self.dirty = true;
                 return IslandEvent::None;
             }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
+        {
+            let mut cursor_dip = None;
+            let mut pt = POINT::default();
+            let mut wr = RECT::default();
+            unsafe {
+                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                    let s = self.dpi / 96.0;
+                    cursor_dip = Some(((pt.x - wr.left) as f32 / s, (pt.y - wr.top) as f32 / s));
+                }
+            }
+            let dir: i64 = if delta > 0 { 1 } else { -1 };
+            let mut handled = false;
+            if let Some((cx, cy)) = cursor_dip {
+                if self.clock_tab == crate::clock::ClockTab::Alarm {
+                    if let Some(ed) = &mut self.clock_alarm_editor {
+                        if self.renderer.layout.clock_layout.editor_hour_rect.contains(cx, cy) {
+                            ed.hour = ((i32::from(ed.hour) + dir as i32).rem_euclid(24)) as u8;
+                            self.dirty = true;
+                            handled = true;
+                        } else if self.renderer.layout.clock_layout.editor_min_rect.contains(cx, cy) {
+                            ed.minute = ((i32::from(ed.minute) + dir as i32).rem_euclid(60)) as u8;
+                            self.dirty = true;
+                            handled = true;
+                        }
+                    }
+                } else if self.clock_tab == crate::clock::ClockTab::Timer
+                    && self.renderer.layout.clock_layout.timer_ring_rect.contains(cx, cy)
+                    && self.widget_monitor.snapshot().clock.timer_mode == crate::clock::TimerMode::Countdown
+                {
+                    self.widget_monitor.clock_service_mut().adjust_countdown_seconds(dir * 60);
+                    self.dirty = true;
+                    handled = true;
+                }
+            }
+            if !handled {
+                let max_s = self.renderer.layout.clock_layout.max_scroll;
+                let next = if delta < 0 {
+                    (self.clock_scroll + 1).min(max_s)
+                } else {
+                    self.clock_scroll.saturating_sub(1)
+                };
+                if next != self.clock_scroll {
+                    self.clock_scroll = next;
+                    self.dirty = true;
+                }
+            }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::AiQuota)
+        {
+            let step = if delta < 0 { 1 } else { -1 };
+            let _ = self.widget_monitor.ai_service_mut().scroll_list(step);
+            self.widget_monitor.sync_ai_snapshot_now();
+            self.dirty = true;
         }
         if !self.expanded || delta == 0 {
             return IslandEvent::None;
@@ -1099,6 +1334,10 @@ impl IslandWindow {
     }
 
     pub fn set_expanded(&mut self, exp: bool) {
+        self.set_expanded_with_reason(exp, "");
+    }
+
+    pub fn set_expanded_with_reason(&mut self, exp: bool, reason: &str) {
         if self.expanded != exp {
             self.expanded = exp;
             if !exp || self.expanded_target == crate::widgets::ExpandedTarget::Base {
@@ -1117,14 +1356,26 @@ impl IslandWindow {
                 }
             }
             self.dirty = true;
-            logger::info(
-                "ISLAND",
-                &format!(
-                    "{} ({:?})",
-                    if exp { "Expanded" } else { "Collapsed" },
-                    self.expanded_target
-                ),
-            );
+            if reason.is_empty() {
+                logger::info(
+                    "ISLAND",
+                    &format!(
+                        "{} ({:?})",
+                        if exp { "Expanded" } else { "Collapsed" },
+                        self.expanded_target
+                    ),
+                );
+            } else {
+                logger::info(
+                    "ISLAND",
+                    &format!(
+                        "{} ({:?}) [reason={}]",
+                        if exp { "Expanded" } else { "Collapsed" },
+                        self.expanded_target,
+                        reason
+                    ),
+                );
+            }
         }
     }
 
@@ -1154,6 +1405,7 @@ impl IslandWindow {
             self.renderer.release_hidden_surfaces();
             self.liquid_glass.release_resources();
             self.toast_comet.release_swap_chain_target();
+            self.weather_vfx.release_resources();
         }
     }
 
@@ -1227,8 +1479,6 @@ impl IslandWindow {
         );
     }
 
-    /// Non-blocking desktop backdrop poll for Liquid Glass: only marks the island dirty when
-    /// pixels behind the active pill actually changed.
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.sync_capture_exclusion(cfg);
         if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
@@ -1282,6 +1532,8 @@ impl IslandWindow {
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
+                self.toast_comet.release_swap_chain_target();
+                self.weather_vfx.release_resources();
             }
             unsafe {
                 let _ = ShowWindow(
@@ -1296,8 +1548,6 @@ impl IslandWindow {
             if should_show {
                 self.ensure_topmost_if_needed(None);
             }
-            // Keep display affinity synced to actual visibility so Windows 10 DWM cleanly
-            // rebinds WDA_EXCLUDEFROMCAPTURE after SW_HIDE -> SW_SHOWNOACTIVATE transitions.
             self.sync_capture_exclusion(cfg);
             logger::info(
                 "ISLAND",
@@ -1402,9 +1652,6 @@ impl IslandWindow {
         self.ensure_topmost_if_needed(None);
     }
 
-    /// Lightweight 4 Hz taskbar/Z-order watchdog for silent Explorer `Shell_TrayWnd` raises
-    /// that do not fire `EVENT_SYSTEM_FOREGROUND`. Zero allocations and zero `SetWindowPos`
-    /// calls when the island is already above the foreground window and taskbar.
     pub fn poll_topmost(&mut self, own_overlay: Option<HWND>) {
         if !self.is_visible || self.fullscreen_blocked || own_overlay.is_some() {
             return;
@@ -1420,7 +1667,6 @@ impl IslandWindow {
         self.ensure_topmost_if_needed(own_overlay);
     }
 
-    /// Event-driven, fullscreen-safe topmost check & repair (zero redundant DWM churn).
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
         if !self.is_visible {
             return;
@@ -1472,8 +1718,6 @@ impl IslandWindow {
         self.frame_timer_ms = interval_ms;
     }
 
-    // Keep interaction and spring motion at display refresh. The audio bands
-    // and elapsed time can share a lower-frequency timer between interactions.
     pub fn needs_continuous_render(&self) -> bool {
         self.is_visible && !self.needs_gpu_recovery
             && (self.dirty || self.is_morph_active() || self.dragging_seek)
@@ -1483,15 +1727,15 @@ impl IslandWindow {
         self.dirty || (self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render()))
     }
 
-    /// True only during active morph/transition/drag bursts where trimming could cause micro-stutter.
-    /// Steady-state Xiaoyu idle animation and music playback do NOT block periodic memory trimming.
     pub fn is_busy_for_trim(&self) -> bool {
         self.dragging_seek
+            || self.active_toast.is_some()
             || self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.pager.is_active()
+            || self.widget_anim.is_active()
             || self.cover_transition > 0.0
             || self.banner_phase != 0
             || self.track_blur_pulse > 0.0
@@ -1540,7 +1784,6 @@ impl IslandWindow {
             .unwrap_or_else(|| xiaoyu.current_expression().expanded_title_zh())
     }
 
-    /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         let live_dpi = if self.active_monitor.hmon_raw != 0 {
             self.active_monitor.query_live_dpi().round() as u32
@@ -1560,8 +1803,6 @@ impl IslandWindow {
         }
     }
 
-    /// Dynamically resizes the HWND, SwapChain, D2D target, and Composition visuals
-    /// whenever DPI scale or required canvas width (for long titles/lyrics) changes.
     fn resize_surface(
         &mut self,
         gpu: &GpuContext,
@@ -1581,6 +1822,7 @@ impl IslandWindow {
             self.renderer.release_transient_blur_surfaces();
             self.liquid_glass.release_swap_chain_target();
             self.toast_comet.release_swap_chain_target();
+            self.weather_vfx.release_swap_chain_target();
             self.dc.SetTarget(None);
             self.target_bitmap = dummy;
             let resized = self
@@ -1594,7 +1836,6 @@ impl IslandWindow {
                 )
                 .is_ok();
 
-            // A failed resize leaves the previous buffers usable. Restore the original target.
             let bound_dpi = if resized { target_dpi } else { self.dpi };
             let Ok(bitmap) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, bound_dpi)
             else {
@@ -1632,8 +1873,6 @@ impl IslandWindow {
         }
     }
 
-    /// Returns true only when screen coordinates fall inside the actual island pill
-    /// (excludes outer visual-only halos such as the Toast cosmic comet border).
     pub fn point_inside_pill(&self, x_scr: i32, y_scr: i32) -> bool {
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr).is_err() } {
@@ -1645,7 +1884,6 @@ impl IslandWindow {
         self.renderer.layout.pill.contains(lx, ly)
     }
 
-    /// Keeps input within the pill pixels without clipping fractional visual alpha.
     fn sync_window_rgn(
         &mut self,
         pill: Rect,
@@ -1654,9 +1892,6 @@ impl IslandWindow {
         side: Option<Side>,
         comet_margin_dip: f32,
     ) {
-        // The side scan already rounds its full silhouette outward, including
-        // the two concave fillets. Inflating the body here would admit empty
-        // corner pixels into the HWND during fractional-DPI morphs.
         let scale = self.dpi / 96.0;
         let padding = if side.is_some() {
             0.0
@@ -1672,14 +1907,11 @@ impl IslandWindow {
         }
     }
 
-    /// Polled every 20ms to seamlessly toggle click-through, handle hover/leave delays,
-    /// detect outside clicks for ClickOutside collapse, and refresh the idle clock on minute change.
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
         self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         if !self.is_visible {
             return;
         }
-        // Keep idle clock accurate on minute/second boundaries without burning CPU
         let show_secs = !cfg.island_position.is_side()
             && cfg.idle_content == IdleContent::Time
             && cfg.idle_time_style.shows_seconds();
@@ -1724,6 +1956,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
+        self.dispatch_due_clock_alerts(cfg);
 
         let mut pt = POINT::default();
         let mut wr = RECT::default();
@@ -1769,8 +2002,6 @@ impl IslandWindow {
 
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
 
-        // Once the pointer enters the expanded pill's final span (after any active page swap),
-        // retire the pre-expand / pre-page hover bridge so later leaves collapse normally.
         if self.expanded && inside && self.morph_spring.target > 0.5 && !self.pager.is_active() {
             let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
             let expanded_half_w = self.width_spring.target * 0.5;
@@ -1923,14 +2154,15 @@ impl IslandWindow {
                 self.dirty = true;
             }
             if self.expanded {
+                let relay_sticky = self.is_file_relay_sticky_expanded(cfg);
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
-                        if in_keep_alive {
+                        if in_keep_alive || relay_sticky {
                             self.hover_leave_at = None;
                         } else {
                             let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
                             if t_leave.elapsed().as_millis() >= cfg.collapse_delay_ms as u128 {
-                                self.set_expanded(false);
+                                self.set_expanded_with_reason(false, "leave_delay");
                             }
                         }
                     }
@@ -1939,8 +2171,8 @@ impl IslandWindow {
                             ((GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000) != 0
                                 || ((GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16) & 0x8000) != 0
                         };
-                        if btn_down && !self.outside_mouse_down {
-                            self.set_expanded(false);
+                        if !relay_sticky && btn_down && !self.outside_mouse_down {
+                            self.set_expanded_with_reason(false, "click_outside");
                         }
                         self.outside_mouse_down = btn_down;
                     }
@@ -1951,7 +2183,6 @@ impl IslandWindow {
         }
     }
 
-    /// Shows pointer finger (`IDC_HAND`) when the island can be clicked to expand or hovering interactive controls.
     pub fn apply_cursor(&self, cfg: &AppConfig) {
         let pointer = match self.hover_target {
             HitTarget::BtnPrev
@@ -1963,7 +2194,10 @@ impl IslandWindow {
             | HitTarget::NextSession
             | HitTarget::AlbumArt
             | HitTarget::Clipboard(_)
-            | HitTarget::Calendar(_) => true,
+            | HitTarget::Calendar(_)
+            | HitTarget::Clock(_)
+            | HitTarget::AiQuota(_)
+            | HitTarget::FileRelay(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded
@@ -1986,10 +2220,19 @@ impl IslandWindow {
         }
     }
 
-    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
+    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> Option<Vec<std::path::PathBuf>> {
         if self.active_banner.is_some() {
             self.hover_target = HitTarget::None;
-            return;
+            return None;
+        }
+        if let Some((sx, sy, _)) = &self.file_relay_drag_press {
+            let dx = x_px - *sx;
+            let dy = y_px - *sy;
+            if dx * dx + dy * dy >= 25 {
+                let (_, _, paths) = self.file_relay_drag_press.take().unwrap();
+                self.pressed_target = HitTarget::None;
+                return Some(paths);
+            }
         }
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
@@ -2001,7 +2244,7 @@ impl IslandWindow {
                 self.seek_preview = Some(clamp01((lx - pb.x) / pb.w));
                 self.dirty = true;
             }
-            return;
+            return None;
         }
 
         let new_hit = self.renderer.hit_test(lx, ly);
@@ -2009,6 +2252,7 @@ impl IslandWindow {
             self.hover_target = new_hit;
             self.dirty = true;
         }
+        None
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
@@ -2020,6 +2264,17 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let hit = self.renderer.hit_test(lx, ly);
         self.pressed_target = hit;
+        self.file_relay_drag_press = match hit {
+            HitTarget::FileRelay(crate::widgets::FileRelayHit::DragItem(idx)) => self
+                .file_relay_store
+                .path_by_index(idx)
+                .map(|p| (x_px, y_px, vec![p])),
+            HitTarget::FileRelay(crate::widgets::FileRelayHit::DragAll) => {
+                let all = self.file_relay_store.all_paths();
+                (!all.is_empty()).then_some((x_px, y_px, all))
+            }
+            _ => None,
+        };
 
         if hit == HitTarget::ProgressBar {
             self.dragging_seek = true;
@@ -2138,6 +2393,7 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
+        self.file_relay_drag_press = None;
         if let Some(notif) = self.dismiss_toast() {
             crate::toast::activate_toast(&notif);
             return IslandEvent::None;
@@ -2262,6 +2518,9 @@ impl IslandWindow {
                         if self.clipboard_store.copy_entry_by_id(id) {
                             self.widget_monitor
                                 .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                            if cfg.clipboard_auto_paste {
+                                crate::clipboard::send_ctrl_v();
+                            }
                         }
                         IslandEvent::None
                     }
@@ -2381,6 +2640,348 @@ impl IslandWindow {
                     CalendarHit::None => IslandEvent::None,
                 }
             }
+            HitTarget::Clock(clock_hit) => {
+                use crate::clock::{AlarmItem, ClockTab, ALARM_LABEL_PRESETS};
+                use crate::widgets::{ClockAlarmEditor, ClockHit};
+                match clock_hit {
+                    ClockHit::SelectTab(tab) => {
+                        self.clock_tab = tab;
+                        self.clock_scroll = 0;
+                        self.clock_city_picker = false;
+                        self.clock_alarm_editor = None;
+                        self.widget_monitor.set_clock_active_tab(tab);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::StopRinging => {
+                        self.widget_monitor.clock_service_mut().stop_ringing();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::SnoozeRinging => {
+                        self.widget_monitor.clock_service_mut().snooze_ringing();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::ToggleCityPicker => {
+                        self.clock_city_picker = !self.clock_city_picker;
+                        self.clock_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AddCity(cid) => {
+                        let mut cities = cfg.clock_world_cities.clone();
+                        if let Some(pos) = cities.iter().position(|c| c == cid) {
+                            cities.remove(pos);
+                        } else {
+                            cities.push(cid.to_string());
+                        }
+                        self.dirty = true;
+                        IslandEvent::SaveClockWorldCities(cities)
+                    }
+                    ClockHit::RemoveCity(idx) => {
+                        let mut cities = cfg.clock_world_cities.clone();
+                        if idx < cities.len() {
+                            cities.remove(idx);
+                            self.clock_scroll = self.clock_scroll.min(cities.len().saturating_sub(3));
+                            self.dirty = true;
+                            IslandEvent::SaveClockWorldCities(cities)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::SetDefaultCity(cid) => {
+                        let next = if cfg.clock_default_city == cid {
+                            String::new()
+                        } else {
+                            cid.to_string()
+                        };
+                        self.dirty = true;
+                        IslandEvent::SaveClockDefaultCity(next)
+                    }
+                    ClockHit::AlarmNew => {
+                        let ck = &self.widget_monitor.snapshot().clock;
+                        let next_min = (ck.local_minute + 5) % 60;
+                        let next_hr = if ck.local_minute + 5 >= 60 { (ck.local_hour + 1) % 24 } else { ck.local_hour };
+                        self.clock_alarm_editor = Some(ClockAlarmEditor {
+                            editing_id: None,
+                            hour: next_hr,
+                            minute: next_min,
+                            repeat_mask: 0,
+                            label: "闹钟".to_string(),
+                        });
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmToggle(id) => {
+                        let mut alarms = cfg.clock_alarms.clone();
+                        if let Some(a) = alarms.iter_mut().find(|a| a.id == id) {
+                            a.enabled = !a.enabled;
+                            self.dirty = true;
+                            IslandEvent::SaveClockAlarms(alarms)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::AlarmEdit(id) => {
+                        if let Some(a) = cfg.clock_alarms.iter().find(|a| a.id == id) {
+                            self.clock_alarm_editor = Some(ClockAlarmEditor {
+                                editing_id: Some(a.id),
+                                hour: a.hour,
+                                minute: a.minute,
+                                repeat_mask: a.repeat_mask,
+                                label: a.label.clone(),
+                            });
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdHourUp => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.hour = (ed.hour + 1) % 24;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdHourDown => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.hour = (ed.hour + 23) % 24;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdMinUp => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.minute = (ed.minute + 1) % 60;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdMinDown => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.minute = (ed.minute + 59) % 60;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdWeekday(bit) => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            if bit < 7 {
+                                ed.repeat_mask ^= 1u8 << bit;
+                                self.dirty = true;
+                            }
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdNextLabel => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            let cur_idx = ALARM_LABEL_PRESETS.iter().position(|&p| p == ed.label).unwrap_or(0);
+                            let next = ALARM_LABEL_PRESETS[(cur_idx + 1) % ALARM_LABEL_PRESETS.len()];
+                            ed.label = next.to_string();
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdSave => {
+                        if let Some(ed) = self.clock_alarm_editor.take() {
+                            let mut alarms = cfg.clock_alarms.clone();
+                            if let Some(eid) = ed.editing_id {
+                                if let Some(a) = alarms.iter_mut().find(|a| a.id == eid) {
+                                    a.hour = ed.hour;
+                                    a.minute = ed.minute;
+                                    a.repeat_mask = ed.repeat_mask;
+                                    a.label = ed.label;
+                                    a.enabled = true;
+                                }
+                            } else {
+                                let new_id = alarms.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                                alarms.push(AlarmItem {
+                                    id: new_id,
+                                    hour: ed.hour,
+                                    minute: ed.minute,
+                                    enabled: true,
+                                    repeat_mask: ed.repeat_mask,
+                                    label: ed.label,
+                                });
+                            }
+                            alarms.sort_by_key(|a| (a.hour, a.minute, a.id));
+                            self.dirty = true;
+                            IslandEvent::SaveClockAlarms(alarms)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::AlarmEdCancel => {
+                        self.clock_alarm_editor = None;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdDelete => {
+                        if let Some(ed) = self.clock_alarm_editor.take() {
+                            if let Some(eid) = ed.editing_id {
+                                let mut alarms = cfg.clock_alarms.clone();
+                                alarms.retain(|a| a.id != eid);
+                                self.dirty = true;
+                                IslandEvent::SaveClockAlarms(alarms)
+                            } else {
+                                IslandEvent::None
+                            }
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::StopwatchToggle => {
+                        self.widget_monitor.clock_service_mut().stopwatch_toggle();
+                        self.clock_tab = ClockTab::Stopwatch;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::StopwatchLapReset => {
+                        self.widget_monitor.clock_service_mut().stopwatch_lap_or_reset();
+                        self.clock_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerSelectMode(mode) => {
+                        self.widget_monitor.clock_service_mut().set_timer_mode(
+                            mode,
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerPresetSecs(secs) => {
+                        self.widget_monitor.clock_service_mut().set_countdown_seconds(secs);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerAdjustSecs(delta) => {
+                        self.widget_monitor.clock_service_mut().adjust_countdown_seconds(delta);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerToggle => {
+                        self.widget_monitor.clock_service_mut().timer_toggle(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerReset => {
+                        self.widget_monitor.clock_service_mut().timer_reset(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::PomoSelectPhase(phase) => {
+                        self.widget_monitor.clock_service_mut().set_pomo_phase(
+                            phase,
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::PomoSkipPhase => {
+                        self.widget_monitor.clock_service_mut().skip_pomo_phase(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::None => IslandEvent::None,
+                }
+            }
+            HitTarget::AiQuota(ai_hit) => {
+                use crate::ai_monitor::AiExpandedStyle;
+                use crate::widgets::AiQuotaHit;
+                match ai_hit {
+                    AiQuotaHit::SelectPlatform(idx) => {
+                        let _ = self.widget_monitor.ai_service_mut().select_platform(idx);
+                        self.widget_monitor.sync_ai_snapshot_now();
+                        self.dirty = true;
+                        if cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList {
+                            IslandEvent::SetAiExpandedStyle(AiExpandedStyle::DetailCards)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    AiQuotaHit::SelectGroup(idx) => {
+                        let _ = self.widget_monitor.ai_service_mut().select_group(idx);
+                        self.widget_monitor.sync_ai_snapshot_now();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    AiQuotaHit::ToggleLayout => {
+                        let next = match cfg.ai_quota_expanded_style {
+                            AiExpandedStyle::DetailCards => AiExpandedStyle::OverviewList,
+                            AiExpandedStyle::OverviewList => AiExpandedStyle::DetailCards,
+                        };
+                        self.dirty = true;
+                        IslandEvent::SetAiExpandedStyle(next)
+                    }
+                    AiQuotaHit::Refresh => {
+                        self.widget_monitor
+                            .trigger_ai_refresh(cfg.ai_quota_refresh_secs as u64);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    AiQuotaHit::None => IslandEvent::None,
+                }
+            }
+            HitTarget::FileRelay(fh) => {
+                use crate::widgets::FileRelayHit;
+                match fh {
+                    FileRelayHit::Collapse => {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            if GetCursorPos(&mut pt).is_ok() {
+                                self.collapse_cursor_anchor = Some((pt.x, pt.y));
+                            }
+                        }
+                        self.set_expanded_with_reason(false, "file_relay_manual_collapse");
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    FileRelayHit::ClearAll => {
+                        if self.file_relay_store.clear() {
+                            self.file_relay_scroll = 0;
+                            self.renderer.release_file_relay_icons();
+                            self.widget_monitor
+                                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    FileRelayHit::RemoveItem(id) => {
+                        if self.file_relay_store.remove_id(id) {
+                            let rows = (self.file_relay_store.len() + 3) / 4;
+                            let max_s = rows.saturating_sub(2);
+                            self.file_relay_scroll = self.file_relay_scroll.min(max_s);
+                            if self.file_relay_store.is_empty() {
+                                self.renderer.release_file_relay_icons();
+                            }
+                            self.widget_monitor
+                                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    FileRelayHit::DragItem(_) | FileRelayHit::DragAll | FileRelayHit::None => {
+                        IslandEvent::None
+                    }
+                }
+            }
             HitTarget::PillBody => {
                 if !self.expanded {
                     let target = if cfg.island_position.is_side() {
@@ -2403,7 +3004,7 @@ impl IslandWindow {
                         self.expanded_target = target;
                         self.set_expanded(true);
                     }
-                } else {
+                } else if !self.is_file_relay_sticky_expanded(cfg) {
                     self.set_expanded(false);
                 }
                 IslandEvent::None
@@ -2420,9 +3021,6 @@ impl IslandWindow {
         IslandEvent::ShowContextMenu(pt.x, pt.y)
     }
 
-    /// Renders one frame.
-    /// - In Standard Mode (`!cfg.performance_mode`): runs uncapped at monitor-native VSync (`Present(1, 0)`).
-    /// - In Performance Mode (`cfg.performance_mode`): uses gentle 30 FPS timer pacing.
     pub fn tick_and_render(
         &mut self,
         gpu: &GpuContext,
@@ -2433,8 +3031,6 @@ impl IslandWindow {
     ) {
         let font_gen = crate::gfx::ui_font_generation();
         if self.font_gen != font_gen {
-            // DirectWrite formats are immutable once created, so rebuild the whole
-            // renderer (and its widget caches) to apply the new font immediately.
             let rebuilt = IslandRenderer::new(gpu, &self.dc, self.dpi);
             if let Ok(renderer) = rebuilt {
                 self.font_gen = font_gen;
@@ -2573,8 +3169,6 @@ impl IslandWindow {
                 && t.track_revision == media.track_revision
                 && track_key_matches(&t.track_key, media)
         });
-        // Always advance timeline with the real live SMTC snapshot (never frozen pager outgoing)
-        // so active & background sessions stay accurately synchronized across session switches.
         let lyric_pos_secs = self.lyric_timeline.advance(media, live_matched_lyric);
         let matched_lyric_track = live_matched_lyric.filter(|t| {
             displayed_media.has_session
@@ -2694,7 +3288,6 @@ impl IslandWindow {
         }
 
         if self.lyric_transitioning {
-            // Avoid jumping on frame 0 with stale idle timer dt; start smoothly near 0 and switch into VSync.
             let step_dt = if lyric_just_started { dt.min(0.008) } else { dt };
             let spring_active = self.lyric_slide_spring.update(step_dt, 0.0015);
             self.lyric_elapsed += step_dt;
@@ -2709,11 +3302,9 @@ impl IslandWindow {
         let monitor_width = self.monitor_w_px as f32 / (self.dpi / 96.0);
         let mon_w_dip = monitor_width.max(MIN_CANVAS_W_DIP);
         let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
-        // Always keep title width cached so expanded-state ellipsis stabilization knows if title overflows
         if !side_mode && media.has_session && !media.title.trim().is_empty() {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
-        // Manage Xiaoyu Assistant lifecycle (enter on idle Xiaoyu, playful exit when switching to Time/Blank)
         let was_xiaoyu_visible = self.xiaoyu.is_visible();
         if media.has_session || self.active_toast.is_some() {
             if self.xiaoyu.is_visible() {
@@ -2740,7 +3331,6 @@ impl IslandWindow {
                     widgets:self.widget_monitor.snapshot(),media,
                 });
             }
-            // Always feed COMPACT width (never expanded width!) so Xiaoyu never roams past compact pill edges
             let compact_stage_w = if !side_mode && !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
@@ -2776,7 +3366,6 @@ impl IslandWindow {
                 && cfg.dual_line_lyrics
                 && matches!(self.lyric_current, LyricSlotOwned::Text(_))
                 && self.lyric_secondary.is_some();
-            // Keep 36dp dual-line height during KTV 3-dot countdown so the pill never bounces vertically
             let track_supports_dual = matched_lyric_track.is_some_and(|t| {
                 t.lines.len() >= 2 || t.lines.iter().any(|l| l.translation.is_some())
             });
@@ -2785,7 +3374,6 @@ impl IslandWindow {
                     && cfg.dual_line_lyrics
                     && matches!(self.lyric_current, LyricSlotOwned::Countdown)
                     && track_supports_dual);
-            // Match MediaHeader art_right (6 + 18 = 24dp in single-line, 6 + 26 = 32dp in dual-line)
             let art_right = if dual_height_active { 32.0 } else { 24.0 };
             let width = match (&self.lyric_current, cfg.lyrics_enabled) {
                 (LyricSlotOwned::Text(text), true) => {
@@ -2866,6 +3454,13 @@ impl IslandWindow {
         }
         self.clipboard_was_expanded = clip_expanded_now;
         self.clipboard_was_enabled = cfg.clipboard_widget_enabled;
+        let relay_expanded_now = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+        if !relay_expanded_now && self.file_relay_was_expanded {
+            self.renderer.release_file_relay_icons();
+        }
+        self.file_relay_was_expanded = relay_expanded_now;
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2877,6 +3472,9 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
                 crate::widgets::WidgetKind::Battery => cfg.battery_widget_enabled,
                 crate::widgets::WidgetKind::Calendar => cfg.calendar_widget_enabled,
+                crate::widgets::WidgetKind::Clock => cfg.clock_widget_enabled,
+                crate::widgets::WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
+                crate::widgets::WidgetKind::FileRelay => cfg.file_relay_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2886,6 +3484,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
+        self.dispatch_due_clock_alerts(cfg);
         let standalone_widgets = widgets_visible
             && !media.has_session
             && !self.xiaoyu.is_visible()
@@ -2895,18 +3494,21 @@ impl IslandWindow {
         // pages (media / idle panel and session paging) keep working.
         let compact_widgets_only =
             standalone_widgets || (widgets_visible && !cfg.primary_zone_enabled);
-        let weather_snap = &self.widget_monitor.snapshot().weather;
-        let clip_snap = &self.widget_monitor.snapshot().clipboard;
-        let cal_snap = &self.widget_monitor.snapshot().calendar;
+        let widget_widths = if widgets_visible {
+            self.renderer
+                .measure_compact_widget_widths(cfg, self.widget_monitor.snapshot())
+        } else {
+            [0.0; crate::widgets::WidgetKind::COUNT]
+        };
         let (compact_width, widget_base_w) = if widgets_visible {
             if compact_widgets_only {
                 (
-                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap, cal_snap),
+                    crate::widgets::measure_widgets_standalone_width_from(cfg, &widget_widths),
                     0.0,
                 )
             } else {
                 let ext =
-                    crate::widgets::measure_widgets_extension_width(cfg, weather_snap, clip_snap, cal_snap);
+                    crate::widgets::measure_widgets_extension_width_from(cfg, &widget_widths);
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 (
                     (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
@@ -2957,13 +3559,17 @@ impl IslandWindow {
         } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Calendar)
         {
-            // Extra-Large Expanded Tier (1.5x Clipboard = 1.77x expanded_width x 261dp)
             let cw = (cfg.expanded_width * 1.18 * 1.5).clamp(520.0, (mon_w_dip - 32.0).max(520.0));
             (cw, 261.0, 28.0)
         } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::AiQuota)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
         {
-            // Large Expanded Tier (1.18x expanded_width x 174dp)
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)
         } else if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
@@ -3003,7 +3609,6 @@ impl IslandWindow {
             (compact_width, compact_height, compact_radius, 0.0)
         };
         if side_media_expanded && self.dragging_seek {
-            // A changing lyric must not move the endpoints under the captured pointer.
             target_w = self.width_spring.target;
         }
 
@@ -3030,18 +3635,15 @@ impl IslandWindow {
         self.composition.set_root_opacity(passthrough_opacity);
 
         let was_morph_active = self.is_morph_active();
-        // Always animate island size/morph changes with springs so no resize ever snaps.
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
         let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
         let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
-        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
+        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update_with_widths(
             cfg,
-            &self.widget_monitor.snapshot().weather,
-            &self.widget_monitor.snapshot().clipboard,
-            &self.widget_monitor.snapshot().calendar,
+            &widget_widths,
             side_mode,
             compact_widgets_only,
             dt,
@@ -3057,9 +3659,12 @@ impl IslandWindow {
             || passthrough_animating
             || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
-        let toast_comet_progress = if self.active_toast.is_some() && self.motion_enabled {
+        let toast_comet_progress = if self.active_toast.is_some()
+            && self.motion_enabled
+            && cfg.toast_comet_border
+            && !cfg.performance_mode
+        {
             self.toast_started_at.map(|started| {
-                // Finish 50ms before the 5.0s toast closes for harmonious completion
                 let anim_dur = 5.0 - 0.050;
                 (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
             })
@@ -3067,6 +3672,13 @@ impl IslandWindow {
             None
         };
         let toast_comet_active = toast_comet_progress.is_some_and(|p| p < 1.0);
+        let clock_realtime_active = !side_mode
+            && cfg.clock_widget_enabled
+            && self.widget_monitor.is_clock_realtime_active(
+                self.expanded
+                    && self.expanded_target
+                        == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock),
+            );
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.banner_phase != 0
@@ -3075,7 +3687,8 @@ impl IslandWindow {
             || self.lyric_countdown_visible()
             || self.xiaoyu.wants_high_refresh(!side_mode)
             || self.dragging_seek
-            || toast_comet_active;
+            || toast_comet_active
+            || clock_realtime_active;
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
@@ -3101,8 +3714,6 @@ impl IslandWindow {
         }
         self.dirty = false;
 
-        // Grow canvas generously when a super-long lyric exceeds current width, and only shrink
-        // back after 15s of settled smaller width so SwapChain ResizeBuffers NEVER flashes mid-song!
         let max_canvas_w = if side_mode {
             side_canvas_limit.max(SIDE_CANVAS_W)
         } else if has_active_lyric_slot {
@@ -3210,7 +3821,6 @@ impl IslandWindow {
             },
         );
         let h = if side_mode {
-            // Keep the shell at least as tall as the base unit while its height settles.
             self.height_spring.value.max(MINI_SIZE)
         } else if media.has_session {
             soften_undershoot(self.height_spring.value, compact_height, 3.0)
@@ -3254,7 +3864,7 @@ impl IslandWindow {
                     .and_then(|factory| shape.geometry(&factory))
                     .ok()
                     .map(|geometry| {
-                        self.composition.set_side_outline(&geometry, scale);
+                        self.composition.set_side_outline(shape, &geometry, scale);
                         (shape, geometry)
                     });
             }
@@ -3382,7 +3992,6 @@ impl IslandWindow {
             None
         };
 
-        // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions
         self.renderer.render(
             gpu,
             &self.dc,
@@ -3425,6 +4034,11 @@ impl IslandWindow {
             self.calendar_view_ym,
             self.calendar_selected_ymd,
             self.calendar_scroll,
+            self.clock_tab,
+            self.clock_scroll,
+            self.clock_city_picker,
+            self.clock_alarm_editor.as_ref(),
+            self.file_relay_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,
@@ -3445,8 +4059,6 @@ impl IslandWindow {
             liquid_glass_prepass,
         );
 
-        // 3. Render outer Toast comet / meteor streaming border via native D3D11 HLSL shader
-        //    strictly OUTSIDE the pill silhouette (unclipped by Composition when active).
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
                 if progress < 1.0 {
@@ -3469,7 +4081,48 @@ impl IslandWindow {
             }
         }
 
-        // Detect & log any abnormal single-frame screen-space pill jump for flicker diagnosis
+        let weather_vfx_intensity = if !side_mode
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && passthrough_opacity > 0.01
+            && displayed_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && morph_t > 0.25
+        {
+            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
+            let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
+            (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if weather_vfx_intensity > 0.01 {
+            let weather_snap = &self.widget_monitor.snapshot().weather;
+            let vfx_scene = crate::weather_vfx::WeatherScene::from_weather_data(
+                weather_snap.icon,
+                &weather_snap.condition,
+                weather_snap.is_day,
+                weather_snap.wind_kmh,
+            );
+            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+            unsafe { self.dc.SetTarget(None) };
+            let _ = self.weather_vfx.apply_to_swap_chain(
+                gpu,
+                &self.swap_chain,
+                target_px.width,
+                target_px.height,
+                self.dpi,
+                pill,
+                corner_r,
+                self.created_at.elapsed().as_secs_f32(),
+                weather_vfx_intensity,
+                cfg.is_dark_effective(),
+                vfx_scene,
+            );
+            unsafe { self.dc.SetTarget(&self.target_bitmap) };
+        } else if self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+        }
         if let Some(wr) = {
             let mut r = RECT::default();
             unsafe { GetWindowRect(self.hwnd, &mut r).ok().map(|_| r) }
@@ -3509,9 +4162,6 @@ impl IslandWindow {
             self.last_screen_pill = Some(cur);
         }
 
-        // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
-        // DWM composites the surface on hardware VSync, and main() paces continuous animation
-        // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
         let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
         if present_hr.is_err()
             && present_hr != DXGI_ERROR_DEVICE_REMOVED
@@ -3541,8 +4191,6 @@ impl IslandWindow {
             return;
         }
 
-        // Update FPS meter on a responsive 0.25s window; reset cleanly when waking from idle
-        // so prior idle time never dilutes the live interactive refresh rate readout.
         let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
         if self.fps_frames == 0 && win_elapsed > 0.15 {
             self.fps_window_start = Instant::now();
@@ -3591,6 +4239,7 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        self.drop_target.take();
         self.clipboard_store.detach_listener(self.hwnd);
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -3598,7 +4247,6 @@ impl Drop for IslandWindow {
     }
 }
 
-/// Retains a visible rebound while keeping compact content within its available insets.
 pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
     let distance = (rest - value).max(0.0);
     if distance == 0.0 {
@@ -3619,7 +4267,6 @@ pub(super) fn soften_overshoot(value: f32, rest: f32, room: f32) -> f32 {
 
 fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
     if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
-        // The legacy HWND material paints the entire region, so keep its envelope tight.
         0.0
     } else {
         0.5
@@ -3696,7 +4343,6 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
     if cfg.island_position.is_side() {
         return (MINI_SIZE, MINI_SIZE, MINI_RADIUS);
     }
-    // Apple iOS Dynamic Island resting pill ratio is 126:37 (~3.41:1), scaled sleekly for desktop (26dp height)
     if cfg.idle_content == IdleContent::Xiaoyu {
         return (
             XIAOYU_COMPACT_REST_W,
@@ -3832,8 +4478,6 @@ mod pager_tests {
         pager.start(1, &sess_a);
         assert_eq!(pager.phase, PagePhase::WindUp);
 
-        // Even though SMTC already returned sess_b on frame 1 (16ms),
-        // displayed_media MUST stay frozen on sess_a during WindUp and Exit!
         for _ in 0..3 {
             assert!(pager.update(0.016, &sess_b, true));
             assert_eq!(pager.displayed_media(&sess_b).app_id, "cloudmusic.exe");
@@ -3841,7 +4485,6 @@ mod pager_tests {
             assert_eq!(pager.opacity, 1.0);
         }
 
-        // Advance through Exit: still frozen on sess_a until opacity reaches 0.0
         let mut saw_exit = false;
         let mut saw_zero_handoff = false;
         for _ in 0..20 {
@@ -3865,7 +4508,6 @@ mod pager_tests {
         assert!(saw_exit, "should pass through Exit phase");
         assert!(saw_zero_handoff, "should hand off at opacity == 0.0");
 
-        // Settle Enter spring cleanly to Idle
         for _ in 0..120 {
             if !pager.update(0.016, &sess_b, true) {
                 break;
@@ -3884,7 +4526,6 @@ mod pager_tests {
         let sess_b = mock_media("spotify.exe", "Song B");
 
         pager.start(-1, &sess_a);
-        // Advance through WindUp + Exit while SMTC still reports sess_a
         for _ in 0..20 {
             pager.update(0.010, &sess_a, true);
             if pager.phase == PagePhase::WaitSwap {
@@ -3894,12 +4535,10 @@ mod pager_tests {
         assert_eq!(pager.phase, PagePhase::WaitSwap);
         assert_eq!(pager.opacity, 0.0);
 
-        // Still waiting 30ms later while SMTC hasn't updated yet -> stays invisible
         pager.update(0.030, &sess_a, true);
         assert_eq!(pager.phase, PagePhase::WaitSwap);
         assert_eq!(pager.opacity, 0.0);
 
-        // Now sess_b arrives -> immediately enters from left (-42px)
         pager.update(0.010, &sess_b, true);
         assert_eq!(pager.phase, PagePhase::Enter);
         assert_eq!(pager.displayed_media(&sess_b).app_id, "spotify.exe");
@@ -3954,6 +4593,9 @@ mod pager_tests {
             FeatureItem::Widget(WidgetKind::Clipboard),
             FeatureItem::Widget(WidgetKind::Battery),
             FeatureItem::Widget(WidgetKind::Calendar),
+            FeatureItem::Widget(WidgetKind::Clock),
+            FeatureItem::Widget(WidgetKind::AiQuota),
+            FeatureItem::Widget(WidgetKind::FileRelay),
         ]);
         // Disable interaction on Resource -> excluded from paging; PageOnly on Network -> included!
         cfg.resource_expand_mode = crate::config::WidgetExpandMode::Disabled;
@@ -3985,15 +4627,12 @@ mod pager_tests {
                 ExpandedPage::Widget(WidgetKind::Network),
             ]
         );
-        // Forward from Session A -> Session B -> Weather -> Network -> wraps to Session A
         assert_eq!(step_expanded_page(&pages, 0, 1), Some(&ExpandedPage::MediaSession("b.exe".into())));
         assert_eq!(step_expanded_page(&pages, 1, 1), Some(&ExpandedPage::Widget(WidgetKind::Weather)));
         assert_eq!(step_expanded_page(&pages, 2, 1), Some(&ExpandedPage::Widget(WidgetKind::Network)));
         assert_eq!(step_expanded_page(&pages, 3, 1), Some(&ExpandedPage::MediaSession("a.exe".into())));
-        // Backward from Weather -> Session B (last media session!)
         assert_eq!(step_expanded_page(&pages, 2, -1), Some(&ExpandedPage::MediaSession("b.exe".into())));
 
-        // Turning off global widget_expand_enabled keeps multi-session media paging but drops widgets
         cfg.widget_expand_enabled = false;
         let media_only = build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base);
         assert_eq!(
@@ -4003,7 +4642,6 @@ mod pager_tests {
                 ExpandedPage::MediaSession("b.exe".into()),
             ]
         );
-        // 2-page asymmetric nav: page 0 shows only next; page 1 shows only prev
         assert_eq!(
             expanded_page_nav(&cfg, &media, false, false, ExpandedTarget::Base),
             (false, true)
@@ -4088,7 +4726,6 @@ mod pager_tests {
             (true, false)
         );
 
-        // Verify instant invisible handoff between Idle -> Weather without waiting for SMTC
         let mut pager = SessionPager::new(290.0, 0.34);
         pager.start_transition(
             1,
@@ -4127,9 +4764,7 @@ mod pager_tests {
             right: 1060,
             bottom: 150,
         };
-        // Stationary cursor on right wing stays inside bridge (with 3px pad)
         assert!(point_in_screen_rect(1170, 20, compact_wing, 3));
-        // Diagonal corridor inside left & right triangles stays retained while moving to expanded card
         assert!(point_in_expand_bridge(
             820,
             70,
@@ -4146,7 +4781,6 @@ mod pager_tests {
             false,
             3
         ));
-        // Below the diagonal hypotenuse exits the bridge cleanly
         assert!(!point_in_expand_bridge(
             750,
             120,
@@ -4163,7 +4797,6 @@ mod pager_tests {
             false,
             3
         ));
-        // Bottom island mirrors triangles upward
         let bottom_compact = RECT {
             left: 740,
             top: 1044,
@@ -4192,7 +4825,6 @@ mod pager_tests {
             true,
             3
         ));
-        // Pager outer 10dp keep-alive margin retains slight overshoot outside prev/next buttons
         let mut layout = renderer::IslandLayout::default();
         layout.pill = renderer::Rect {
             x: 100.0,
@@ -4217,7 +4849,6 @@ mod pager_tests {
         assert!(!point_in_pager_keep_margin(&layout, 88.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 432.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 95.0, 20.0, 10.0));
-        // Micro-jitter <= 3px does not clear collapse anchor, deliberate move >= 4px does
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
     }
@@ -4264,8 +4895,6 @@ fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
 }
 
-/// Checks whether `(x, y)` lies inside the pre-expand compact pill footprint or the left/right
-/// diagonal safe triangles connecting the compact wings to the expanded card's outer corners.
 fn point_in_expand_bridge(
     x: i32,
     y: i32,
@@ -4327,7 +4956,6 @@ fn point_in_expand_bridge(
     false
 }
 
-/// Retains expanded state when the cursor overshoots up to `margin` DIPs outside a visible pager button.
 #[inline]
 fn point_in_pager_keep_margin(
     layout: &renderer::IslandLayout,

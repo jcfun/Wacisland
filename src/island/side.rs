@@ -28,7 +28,7 @@ pub(super) fn compact_height(show_spectrum: bool) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
+pub(crate) enum Side {
     Left,
     Right,
 }
@@ -44,7 +44,7 @@ impl Side {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SideShape {
+pub(crate) struct SideShape {
     pub rect: Rect,
     pub radius: f32,
     pub side: Side,
@@ -59,7 +59,7 @@ impl SideShape {
         }
     }
 
-    pub(super) fn geometry(self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
+    pub(crate) fn geometry(self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
         let Rect { x, y, w, h } = self.rect;
         let point = |u: f32, v: f32| D2D_POINT_2F {
             x: x + if self.side == Side::Left { u } else { w - u },
@@ -94,8 +94,6 @@ impl SideShape {
             arc(w - r, h, r, true);
             sink.AddLine(point(f, h));
             arc(0.0, h + f, f, false);
-            // Close the fill beyond the window edge. Only the seven exposed
-            // segments participate in the acrylic stroke.
             sink.SetSegmentFlags(D2D1_PATH_SEGMENT_FORCE_UNSTROKED);
             sink.AddLine(point(-2.0, h + f));
             sink.AddLine(point(-2.0, -f));
@@ -125,8 +123,6 @@ impl SideShape {
     }
 }
 
-/// Conservative horizontal reach over one pixel row, measured from the seam.
-/// The concave fillets flare toward the seam as they approach their outer tips.
 pub(super) fn side_reach(w: f32, h: f32, r: f32, f: f32, y0: f32, y1: f32) -> f32 {
     if y1 <= 0.0 || y0 >= h {
         let distance = if y1 <= 0.0 { y1 + f } else { h + f - y0 };
@@ -203,8 +199,6 @@ mod tests {
                         "{side:?} {w}x{h} at {u},{v}"
                     );
                 }
-                // The visible border skips its closing edge, even though the
-                // fill extends slightly beyond the physical seam for AA.
                 let seam = D2D_POINT_2F {
                     x: x_at(-2.0),
                     y: shape.rect.y + h * 0.5,

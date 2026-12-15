@@ -1,9 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod ai_monitor;
 mod audio;
 mod config;
 mod desktop;
 mod display;
+mod drop;
+mod file_relay;
 mod gfx;
 mod island;
 mod logger;
@@ -17,9 +20,11 @@ mod toast;
 mod tray;
 mod update;
 mod weather;
+mod weather_vfx;
 mod clipboard;
 mod battery;
 mod calendar;
+mod clock;
 mod widgets;
 mod xiaoyu;
 
@@ -32,7 +37,7 @@ use windows::Win32::Foundation::{
     RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, TerminateProcess, WaitForSingleObject,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -40,26 +45,25 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, UnregisterHotKey,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_TIMER, WM_WINDOWPOSCHANGING,
+    RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW,
+    TranslateMessage, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
 use crate::config::{AppConfig, GlassMaterial};
 use crate::desktop::{TopmostEventGuard, WM_APP_ZORDER_SYNC};
+use crate::drop::WM_APP_FILE_DROP;
 use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
@@ -73,8 +77,8 @@ use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
     TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_LIQUID_GLASS, MENU_MAT_SOLID,
-    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH,
-    MENU_TOGGLE_PERF, WM_APP_TRAY,
+    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH, MENU_TOGGLE_PERF,
+    WM_APP_TRAY,
 };
 
 struct AppState {
@@ -90,11 +94,13 @@ struct AppState {
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
+    settings_splash_shown: bool,
     tray_menu: Option<TrayMenuWindow>,
     _tray: TrayIcon,
     _zorder_guard: TopmostEventGuard,
     activate_msg: u32,
     taskbar_created_msg: u32,
+    shellhook_msg: u32,
     release_cold_pages_at: Option<Instant>,
     last_memory_trim_at: Instant,
     was_expanded: bool,
@@ -113,14 +119,12 @@ impl AppState {
     fn maybe_trim_memory(&mut self, is_playing: bool) {
         let expanded = self.island.expanded;
         if self.was_expanded && !expanded {
-            // Reclaim morph blur surface & expanded layout pages right after the 1.5s morph blur cache expires.
             self.schedule_memory_trim(2);
         }
         self.was_expanded = expanded;
 
         let toast_active = self.island.has_active_toast();
         if self.was_toast_active && !toast_active {
-            // Reclaim Toast bitmap & audio pages shortly after the notification finishes.
             self.schedule_memory_trim(2);
         }
         self.was_toast_active = toast_active;
@@ -199,12 +203,11 @@ fn main() {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let activate_msg = unsafe { RegisterWindowMessageW(w!("Wacisland_Activate_Settings_v1")) };
 
-    // Bulletproof single-instance guard (handles both ERROR_ALREADY_EXISTS & ERROR_ACCESS_DENIED across elevation)
     let _mutex = unsafe {
         let mut m = CreateMutexW(None, false, w!("Local\\Wacisland_SingleInstance_v1"));
         let last_err = GetLastError();
@@ -212,7 +215,7 @@ fn main() {
             m.is_err() || last_err == ERROR_ALREADY_EXISTS || last_err == ERROR_ACCESS_DENIED;
         if already_running {
             if started_at_sign_in {
-                CoUninitialize();
+                OleUninitialize();
                 return;
             }
             logger::info(
@@ -236,10 +239,9 @@ fn main() {
                 );
                 if ok.0 != 0 {
                     logger::info("BOOT", "Existing instance responded and activated Settings");
-                    CoUninitialize();
+                    OleUninitialize();
                     return;
                 }
-                // Only take over if we can genuinely terminate the hung zombie process
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(existing_hwnd, Some(&mut pid));
                 if pid != 0 {
@@ -262,7 +264,7 @@ fn main() {
             }
             if !took_over {
                 logger::info("BOOT", "Exiting secondary instance to guarantee single process");
-                CoUninitialize();
+                OleUninitialize();
                 return;
             }
             if let Ok(h) = m {
@@ -276,7 +278,7 @@ fn main() {
     if let Err(err) = run_app(activate_msg, &update_startup) {
         logger::error("BOOT", &format!("Fatal initialization error: {:?}", err));
         if update_startup.validating() {
-            unsafe { CoUninitialize(); }
+            unsafe { OleUninitialize(); }
             return;
         }
         let msg = format!("Wacisland 初始化失败：\n{:?}", err);
@@ -293,7 +295,7 @@ fn main() {
 
     logger::info("BOOT", "========== Wacisland clean shutdown ==========");
     unsafe {
-        CoUninitialize();
+        OleUninitialize();
     }
 }
 
@@ -367,7 +369,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
     unsafe {
-        // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(island.hwnd, WM_APP_POWER_PREVIEW, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(island.hwnd, windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA, MSGFLT_ALLOW, None);
@@ -379,6 +380,8 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let tray = TrayIcon::new(island.hwnd);
     let zorder_guard = TopmostEventGuard::install(island.hwnd);
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let shellhook_msg = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    let _ = unsafe { RegisterShellHookWindow(island.hwnd) };
 
     let open_settings_on_start = std::env::args().any(|a| a == "--settings");
 
@@ -395,11 +398,13 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         audio,
         island,
         settings: None,
+        settings_splash_shown: false,
         tray_menu: None,
         _tray: tray,
         _zorder_guard: zorder_guard,
         activate_msg,
         taskbar_created_msg,
+        shellhook_msg,
         release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
         last_memory_trim_at: Instant::now() - Duration::from_secs(30),
         was_expanded: false,
@@ -435,8 +440,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         update::check(false, anchor, theme);
     }
 
-    // Present at display refresh during interaction and wait for timer
-    // messages when the remaining changes are only spectrum or playback time.
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
@@ -453,17 +456,23 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         let mut fast_flush_streak: u8 = 0;
         let mut msg = MSG::default();
         loop {
-            let (continuous_uncapped, needs_recovery) = APP.with(|cell| {
+            let (continuous_uncapped, island_cont, settings_cont, needs_recovery) = APP.with(|cell| {
                 if let Ok(opt) = cell.try_borrow() {
                     if let Some(app) = opt.as_ref() {
                         let rec = app.island.needs_gpu_recovery;
-                        let cont = !rec
+                        let ic = !rec
                             && !app.cfg.performance_mode
                             && app.island.needs_continuous_render();
-                        return (cont, rec);
+                        let sc = !rec
+                            && !app.cfg.performance_mode
+                            && app
+                                .settings
+                                .as_ref()
+                                .is_some_and(|sw| sw.needs_continuous_render());
+                        return (ic || sc, ic, sc, rec);
                     }
                 }
-                (false, false)
+                (false, false, false, false)
             });
 
             if needs_recovery {
@@ -495,21 +504,27 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     break;
                 }
 
-                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/300/360+ Hz!)
                 let frame_t0 = std::time::Instant::now();
                 let mut pacing = (true, 60u32, 60u32);
                 APP.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
                             let snap = app.smtc.snapshot();
-                            render_island(
-                                &mut app.island,
-                                &app.gpu,
-                                &app.cfg,
-                                &snap,
-                                &app.audio,
-                                app.active_lyric.as_deref(),
-                            );
+                            if island_cont {
+                                render_island(
+                                    &mut app.island,
+                                    &app.gpu,
+                                    &app.cfg,
+                                    &snap,
+                                    &app.audio,
+                                    app.active_lyric.as_deref(),
+                                );
+                            }
+                            if settings_cont {
+                                if let Some(ref mut sw) = app.settings {
+                                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                                }
+                            }
                             pacing = app.island.refresh_pacing_info();
                         }
                     }
@@ -518,9 +533,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                 let (target_is_primary, target_hz, primary_hz) = pacing;
                 let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 540))).max(1000);
                 if target_is_primary || target_hz <= primary_hz {
-                    // Sync to DWM hardware VSync; only treat DwmFlush as occluded/locked if it
-                    // returns instantaneously (<250us) for 4 consecutive frames so 300Hz+ monitors
-                    // (3.33ms/frame) NEVER falsely trigger a 16ms stall!
                     let flush_t0 = std::time::Instant::now();
                     let flush_ok = DwmFlush().is_ok();
                     let flush_us = flush_t0.elapsed().as_micros();
@@ -559,8 +571,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     } else if flush_us < 250 {
                         fast_flush_streak = fast_flush_streak.saturating_add(1);
                         if fast_flush_streak >= 4 {
-                            // Never drop to 60Hz (16ms) on VRR/high-refresh displays!
-                            // Pace strictly to the monitor's native refresh interval (`target_frame_us`).
                             let rem_us = target_frame_us.saturating_sub(elapsed_us) as i64;
                             if rem_us > 250 {
                                 if let Some(timer) = high_res_timer {
@@ -588,8 +598,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                         fast_flush_streak = 0;
                     }
                 } else {
-                    // Target secondary monitor runs at a higher refresh rate than primary:
-                    // pace directly to target_hz with a sub-millisecond high-resolution timer.
                     fast_flush_streak = 0;
                     let elapsed_us = frame_t0.elapsed().as_micros();
                     if elapsed_us + 200 < target_frame_us {
@@ -696,8 +704,10 @@ fn open_or_focus_settings(app: &mut AppState) {
         app.schedule_memory_trim(4);
         return;
     }
-    match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc) {
+    let play_splash = !app.settings_splash_shown;
+    match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc, play_splash) {
         Ok(mut sw) => {
+            app.settings_splash_shown = true;
             logger::info("SETTINGS", "Settings window opened");
             let snap = app.smtc.snapshot();
             sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
@@ -772,13 +782,37 @@ fn handle_island_event(
                 app.island.mark_dirty();
             }
         }
+        IslandEvent::SaveClockAlarms(alarms) => {
+            app.cfg.clock_alarms = alarms;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SaveClockWorldCities(cities) => {
+            if !app.cfg.clock_default_city.is_empty()
+                && !cities.iter().any(|c| c == &app.cfg.clock_default_city)
+            {
+                app.cfg.clock_default_city.clear();
+            }
+            app.cfg.clock_world_cities = cities;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SaveClockDefaultCity(city) => {
+            app.cfg.clock_default_city = city;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SetAiExpandedStyle(style) => {
+            app.cfg.ai_quota_expanded_style = style;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
     }
 }
 
 fn present_system_notices(app: &mut AppState, mut notices: Vec<system_events::SystemNotice>) {
     if notices.is_empty() { return; }
     let mut notice = notices.remove(0);
-    // A multi-volume USB or network handoff is one event; retain every changed name.
     for next in notices { notice.text.push_str(" · "); notice.text.push_str(&next.text); notice.kind = next.kind; }
     present_system_notice(app, notice);
 }
@@ -812,6 +846,7 @@ unsafe extern "system" fn island_wndproc(
     let mut handled = false;
     let mut custom_result: Option<LRESULT> = None;
     let mut pending_menu: Option<Option<(i32, i32)>> = None;
+    let mut pending_drag_out: Option<(Vec<std::path::PathBuf>, bool)> = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -843,9 +878,17 @@ unsafe extern "system" fn island_wndproc(
             return;
         }
 
+        if msg == app.shellhook_msg && app.shellhook_msg != 0 {
+            if wparam.0 == 0x8006 {
+                app.toast.on_shell_flash(HWND(lparam.0 as *mut _));
+            }
+            handled = true;
+            return;
+        }
+
         if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
             logger::info("SHELL", "Explorer TaskbarCreated received -> restoring tray icon & island topmost");
-            app._tray = TrayIcon::new(app.island.hwnd);
+            app._tray.restore();
             let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
             app.island.ensure_topmost_if_needed(own_overlay);
             handled = true;
@@ -856,6 +899,19 @@ unsafe extern "system" fn island_wndproc(
             WM_APP_ZORDER_SYNC => {
                 let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                 app.island.ensure_topmost_if_needed(own_overlay);
+                handled = true;
+            }
+            WM_APP_FILE_DROP => {
+                app.island.on_file_drop_message(&app.cfg);
+                let snap = app.smtc.snapshot();
+                render_island(
+                    &mut app.island,
+                    &app.gpu,
+                    &app.cfg,
+                    &snap,
+                    &app.audio,
+                    app.active_lyric.as_deref(),
+                );
                 handled = true;
             }
             WM_WINDOWPOSCHANGING => {
@@ -876,11 +932,29 @@ unsafe extern "system" fn island_wndproc(
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, system_events::TIMER_INPUT_SETTLE);
                     if let Some(notice) = app.system_events.input_changed() { present_system_notice(app, notice); }
                     handled = true;
+                } else if wparam.0 == system_events::TIMER_PERIPHERAL_SETTLE {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, system_events::TIMER_PERIPHERAL_SETTLE);
+                    app.system_events.poll_peripherals_async();
+                    handled = true;
                 } else if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                     app.island.poll_topmost(own_overlay);
                     app.island.poll_cursor(&app.cfg);
+                    let disable_ids = app.island.take_clock_disable_alarm_ids();
+                    if !disable_ids.is_empty() {
+                        let mut changed = false;
+                        for a in &mut app.cfg.clock_alarms {
+                            if disable_ids.contains(&a.id) && a.enabled {
+                                a.enabled = false;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            app.cfg.save();
+                            app.island.mark_dirty();
+                        }
+                    }
                     app.island.poll_liquid_glass(&app.gpu, &app.cfg);
                     let snap = app.smtc.snapshot();
                     app.maybe_trim_memory(snap.has_session && snap.is_playing);
@@ -944,6 +1018,8 @@ unsafe extern "system" fn island_wndproc(
                             app.active_lyric.as_deref(),
                         );
                     }
+                } else if let Some(notice) = app.system_events.brightness_changed(wparam.0, lparam) {
+                    present_system_notice(app, notice);
                 }
             }
             WM_APP_POWER_PREVIEW => {
@@ -975,11 +1051,20 @@ unsafe extern "system" fn island_wndproc(
                 present_system_notices(app, notices);
                 handled = true;
             }
+            system_events::WM_CAPSLOCK_NOTICE => {
+                if let Some(notice) = app.system_events.capslock_changed() { present_system_notice(app, notice); }
+                handled = true;
+            }
+            system_events::WM_PERIPHERAL_NOTICE => {
+                let notices = app.system_events.peripheral_changed();
+                present_system_notices(app, notices);
+                handled = true;
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE => {
                 let notices = app.system_events.device_changed(wparam.0, lparam);
                 present_system_notices(app, notices);
+                app.system_events.schedule_peripheral_check();
                 app.island.on_battery_device_change(&app.cfg);
-                // Let DefWindowProc return TRUE for device broadcasts.
             }
             windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
                 if let Some(notice) = system_events::receive_preview(lparam) { present_system_notice(app, notice); }
@@ -1026,8 +1111,6 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_NCHITTEST => {
-                // Keep any outer visual-only effects (e.g. Toast cosmic comet border)
-                // strictly outside the interactive hit region of the island.
                 let inside = app
                     .island
                     .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
@@ -1039,7 +1122,9 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_MOUSEMOVE => {
-                app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
+                if let Some(paths) = app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam)) {
+                    pending_drag_out = Some((paths, app.cfg.file_relay_move_on_drag));
+                }
                 app.island.apply_cursor(&app.cfg);
                 handled = true;
             }
@@ -1169,10 +1254,6 @@ unsafe extern "system" fn island_wndproc(
                 let mut cfg_dirty = false;
                 match cmd_id {
                     MENU_OPEN_SETTINGS => open_or_focus_settings(app),
-                    MENU_TOGGLE_EXPAND => {
-                        let next = !app.island.expanded;
-                        app.island.set_expanded(next);
-                    }
                     MENU_MAT_SOLID => {
                         app.cfg.material = GlassMaterial::Solid;
                         logger::info("CONFIG", "Material switched to Solid via menu");
@@ -1248,7 +1329,27 @@ unsafe extern "system" fn island_wndproc(
         }
     });
 
-    // Open custom GPU-drawn themed tray popup menu OUTSIDE the first APP borrow
+    if let Some((paths, allow_move)) = pending_drag_out {
+        let action = crate::drop::start_file_drag_out(&paths, allow_move)
+            .unwrap_or(crate::drop::DropAction::None);
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    app.island.on_file_drag_out_finished(&paths, action);
+                    let snap = app.smtc.snapshot();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                }
+            }
+        });
+    }
+
     if let Some(anchor) = pending_menu {
         APP.with(|cell| {
             if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -1259,7 +1360,6 @@ unsafe extern "system" fn island_wndproc(
                         &app.comp_host,
                         app.island.hwnd,
                         &app.cfg,
-                        app.island.expanded,
                         anchor,
                         tray_menu_wndproc,
                     ) {
@@ -1375,7 +1475,6 @@ unsafe extern "system" fn settings_wndproc(
 ) -> LRESULT {
     let mut handled = false;
     let mut should_close = false;
-    let mut start_drag = false;
     let mut update_theme = None;
 
     APP.with(|cell| {
@@ -1394,6 +1493,7 @@ unsafe extern "system" fn settings_wndproc(
 
         match msg {
             WM_MOUSEMOVE => {
+                sw.track_mouse_leave();
                 let (act, needs_redraw) =
                     sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
                 sw.apply_cursor();
@@ -1417,6 +1517,13 @@ unsafe extern "system" fn settings_wndproc(
                 }
                 handled = true;
             }
+            0x02A3 => {
+                if sw.on_mouse_leave() {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
+                handled = true;
+            }
             WM_SETCURSOR => {
                 sw.apply_cursor();
                 handled = true;
@@ -1426,9 +1533,6 @@ unsafe extern "system" fn settings_wndproc(
                     loword_i32(lparam), hiword_i32(lparam), &mut app.cfg, app.island.hwnd,
                 );
                 match act {
-                    SettingsAction::StartDragTitleBar => {
-                        start_drag = true;
-                    }
                     SettingsAction::CloseRequested => {
                         should_close = true;
                     }
@@ -1530,6 +1634,10 @@ unsafe extern "system" fn settings_wndproc(
                     handled = true;
                 }
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_IME_STARTCOMPOSITION
+            | windows::Win32::UI::WindowsAndMessaging::WM_IME_COMPOSITION => {
+                sw.update_ime_position();
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     let (ui_changed, cfg_changed) = sw.on_char(ch, &mut app.cfg);
@@ -1602,18 +1710,6 @@ unsafe extern "system" fn settings_wndproc(
 
     if let Some(theme) = update_theme {
         update::check(true, hwnd, theme);
-    }
-
-    // Run modal window drag OUTSIDE APP RefCell borrow so Wacisland never freezes/drops messages!
-    if start_drag {
-        let _ = ReleaseCapture();
-        SendMessageW(
-            hwnd,
-            WM_NCLBUTTONDOWN,
-            WPARAM(HTCAPTION as usize),
-            LPARAM(0),
-        );
-        return LRESULT(0);
     }
 
     if should_close {

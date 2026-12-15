@@ -1,5 +1,5 @@
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, LoadCursorW, LoadIconW, PostMessageW,
@@ -35,12 +36,12 @@ use crate::gfx::backdrop::{
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, windows_version, GpuContext};
 use crate::island::renderer::Rect;
+use crate::logger;
 use crate::settings::components::{draw_text_s, fill_rr, stroke_rr, Theme};
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 201;
 
 pub const MENU_OPEN_SETTINGS: usize = 1001;
-pub const MENU_TOGGLE_EXPAND: usize = 1002;
 pub const MENU_MAT_SOLID: usize = 1010;
 pub const MENU_MAT_ACRYLIC: usize = 1011;
 pub const MENU_MAT_LIQUID_GLASS: usize = 1012;
@@ -61,8 +62,7 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND) -> Self {
-        let mut added = false;
+    fn build_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let hicon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
@@ -81,12 +81,67 @@ impl TrayIcon {
             for (slot, ch) in nid.szTip[..max_len].iter_mut().zip(tip.encode_utf16()) {
                 *slot = ch;
             }
+            nid
+        }
+    }
 
+    pub fn new(hwnd: HWND) -> Self {
+        let mut added = false;
+        unsafe {
+            let nid = Self::build_nid(hwnd);
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 added = true;
+                logger::info(
+                    "TRAY",
+                    &format!("Tray icon added (hwnd=0x{:X}, id=1)", hwnd.0 as usize),
+                );
+            } else {
+                let err = GetLastError().0;
+                logger::warn(
+                    "TRAY",
+                    &format!(
+                        "Shell_NotifyIconW(NIM_ADD) failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                        hwnd.0 as usize, err
+                    ),
+                );
             }
         }
         Self { hwnd, added }
+    }
+
+    pub fn restore(&mut self) {
+        unsafe {
+            let nid = Self::build_nid(self.hwnd);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.added = true;
+                logger::info(
+                    "TRAY",
+                    &format!(
+                        "Tray icon restored after TaskbarCreated (hwnd=0x{:X}, id=1)",
+                        self.hwnd.0 as usize
+                    ),
+                );
+            } else if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                self.added = true;
+                logger::info(
+                    "TRAY",
+                    &format!(
+                        "Tray icon already present after TaskbarCreated; refreshed via NIM_MODIFY (hwnd=0x{:X}, id=1)",
+                        self.hwnd.0 as usize
+                    ),
+                );
+            } else {
+                self.added = false;
+                let err = GetLastError().0;
+                logger::warn(
+                    "TRAY",
+                    &format!(
+                        "Tray icon restore failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                        self.hwnd.0 as usize, err
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -100,7 +155,21 @@ impl Drop for TrayIcon {
                     uID: 1,
                     ..Default::default()
                 };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                if Shell_NotifyIconW(NIM_DELETE, &nid).as_bool() {
+                    logger::info(
+                        "TRAY",
+                        &format!("Tray icon removed (hwnd=0x{:X}, id=1)", self.hwnd.0 as usize),
+                    );
+                } else {
+                    let err = GetLastError().0;
+                    logger::warn(
+                        "TRAY",
+                        &format!(
+                            "Shell_NotifyIconW(NIM_DELETE) failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                            self.hwnd.0 as usize, err
+                        ),
+                    );
+                }
             }
         }
     }
@@ -117,8 +186,6 @@ enum MenuEntry {
     Separator,
 }
 
-/// Custom GPU-rendered, theme-synced (Dark / Light / Acrylic) popup menu replacing the native Win32 menu.
-/// Non-blocking and destroyed immediately upon dismissal (0 resident RAM when closed).
 pub struct TrayMenuWindow {
     pub hwnd: HWND,
     owner_hwnd: HWND,
@@ -146,7 +213,6 @@ impl TrayMenuWindow {
         comp_host: &CompositionHost,
         owner_hwnd: HWND,
         cfg: &AppConfig,
-        expanded: bool,
         anchor: Option<(i32, i32)>,
         wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     ) -> Result<Self> {
@@ -155,17 +221,6 @@ impl TrayMenuWindow {
                 cmd_id: MENU_OPEN_SETTINGS,
                 icon: IconKind::Settings,
                 label: "打开设置",
-                checked: false,
-                danger: false,
-            },
-            MenuEntry::Item {
-                cmd_id: MENU_TOGGLE_EXPAND,
-                icon: if expanded { IconKind::Collapse } else { IconKind::Expand },
-                label: if expanded {
-                    "收起灵动岛"
-                } else {
-                    "展开灵动岛"
-                },
                 checked: false,
                 danger: false,
             },
@@ -299,7 +354,6 @@ impl TrayMenuWindow {
             let w_px = (width_dip * scale).round() as i32;
             let h_px = (height_dip * scale).round() as i32;
 
-            // Clamp menu position cleanly inside the active monitor's work area
             let hmon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -314,7 +368,6 @@ impl TrayMenuWindow {
                 }
                 x = x.clamp(work.left + margin, (work.right - w_px - margin).max(work.left));
 
-                // Open upward when clicked near bottom taskbar, downward when clicked near top island
                 let mut y = if py - h_px >= work.top + margin && py > (work.top + work.bottom) / 2 {
                     py - h_px - (4.0 * scale).round() as i32
                 } else {
@@ -348,7 +401,6 @@ impl TrayMenuWindow {
                 dpi,
             )?;
 
-            // Apply rounded corners & dark/light DWM frame on Win11 / SWCA fallback on Win10
             let os = windows_version();
             let dark_val = BOOL(if is_dark { 1 } else { 0 });
             if DwmSetWindowAttribute(
@@ -586,7 +638,7 @@ impl TrayMenuWindow {
                                 h: 1.0,
                             },
                             0.0,
-                            theme.divider,
+                            border,
                         );
                         y += SEP_H_DIP;
                     }

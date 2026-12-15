@@ -1,4 +1,3 @@
-//! UTF-8 text-input caret/selection primitives and Unicode clipboard helpers for Settings.
 
 pub(super) fn read_clipboard_unicode() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
@@ -8,10 +7,12 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
         fn CloseClipboard() -> i32;
         fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
     }
+    const MAX_CLIPBOARD_READ_UTF16: usize = 4096;
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
         fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+        fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
     }
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -19,10 +20,11 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         let text = if !handle.is_null() {
+            let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_READ_UTF16);
             let ptr = GlobalLock(handle);
-            let out = if !ptr.is_null() {
+            let out = if !ptr.is_null() && max_units > 0 {
                 let mut len = 0usize;
-                while len < 512 && *ptr.add(len) != 0 {
+                while len < max_units && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -79,6 +81,33 @@ pub(super) fn write_clipboard_unicode(text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+pub(super) fn is_disallowed_single_line_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+        )
+}
+
+pub(super) fn sanitize_paste_text(raw: &str, trim_and_collapse_url: bool) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !is_disallowed_single_line_char(c))
+        .collect();
+    if !trim_and_collapse_url {
+        return cleaned;
+    }
+    let trimmed = cleaned.trim();
+    let is_url = ["https://", "http://", "webcal://", "webcals://"]
+        .iter()
+        .any(|p| trimmed.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+    if is_url {
+        trimmed.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -231,5 +260,29 @@ mod tests {
         }));
         assert_eq!(time_buf, "14:45");
         assert_eq!((tc, ta), (5, 5));
+    }
+
+    #[test]
+    fn sanitize_and_insert_long_ics_url_without_truncation_or_line_break() {
+        let outlook_wrapped = "  https://outlook.live.com/owa/calendar/00000000-0000-0000-0000-000000000000/\r\n\
+             12345678-90ab-cdef-1234-8daa6786012\u{2028} /cid-5AB0B55341A808E0/\u{2029}calendar.ics\u{FEFF} \n";
+        let clean = sanitize_paste_text(outlook_wrapped, true);
+        assert_eq!(
+            clean,
+            "https://outlook.live.com/owa/calendar/00000000-0000-0000-0000-000000000000/12345678-90ab-cdef-1234-8daa6786012/cid-5AB0B55341A808E0/calendar.ics"
+        );
+        assert!(clean.len() > 128);
+
+        let long_url = format!("https://example.com/cal/{}/basic.ics?token={}", "a".repeat(300), "b".repeat(400));
+        let mut buf = String::new();
+        let (mut caret, mut anchor) = (0usize, 0usize);
+        assert!(text_insert_str(&mut buf, &mut caret, &mut anchor, &long_url, 2048, |c| {
+            !is_disallowed_single_line_char(c)
+        }));
+        assert_eq!(buf, long_url);
+        assert_eq!((caret, anchor), (long_url.len(), long_url.len()));
+
+        let local_path = "  C:\\Users\\My Name\\日程.ics\r\n";
+        assert_eq!(sanitize_paste_text(local_path, true), "C:\\Users\\My Name\\日程.ics");
     }
 }

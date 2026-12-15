@@ -7,7 +7,7 @@ use windows::Graphics::Effects::{
 };
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{BOOL, E_NOTIMPL, HWND};
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, ID2D1Factory, ID2D1Geometry,
@@ -40,25 +40,26 @@ use windows::UI::Composition::{
 };
 
 #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct GeometrySource(ID2D1Geometry);
+struct GeometrySource(crate::island::side::SideShape, ID2D1Geometry);
 
 impl IGeometrySource2D_Impl for GeometrySource_Impl {}
 
 impl IGeometrySource2DInterop_Impl for GeometrySource_Impl {
     fn GetGeometry(&self) -> Result<ID2D1Geometry> {
-        Ok(self.0.clone())
+        Ok(self.1.clone())
     }
 
-    fn TryGetGeometryUsingFactory(&self, _: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
-        Err(E_NOTIMPL.into())
+    fn TryGetGeometryUsingFactory(&self, factory: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
+        match factory {
+            Some(f) => self.0.geometry(f),
+            None => Ok(self.1.clone()),
+        }
     }
 }
 
 use crate::config::{GlassMaterial, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN};
 use crate::gfx::windows_version;
 use crate::logger;
-
-// --- Windows 10 SetWindowCompositionAttribute Acrylic Fallback ---
 
 #[repr(C)]
 struct AccentPolicy {
@@ -110,9 +111,6 @@ fn set_window_accent_policy(
     }
 }
 
-/// Enables or disables Windows 10 HostBackdrop sampling (`ACCENT_ENABLE_HOSTBACKDROP`)
-/// so `Compositor::CreateHostBackdropBrush` receives live desktop pixels on Win32 HWNDs
-/// (Windows 10 1809–22H2 / Build 17763–19045, where `DWMWA_USE_HOSTBACKDROPBRUSH` does not exist).
 pub fn set_win10_host_backdrop(hwnd: HWND, enable: bool) -> bool {
     set_window_accent_policy(
         hwnd,
@@ -126,9 +124,7 @@ pub fn set_win10_host_backdrop(hwnd: HWND, enable: bool) -> bool {
     )
 }
 
-/// Enables or disables Windows 10 native Acrylic blur via `user32!SetWindowCompositionAttribute`.
 pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool {
-    // Win10 DWM ignores ACCENT_ENABLE_ACRYLICBLURBEHIND when the alpha byte is 0x00.
     let safe_tint = if enable && (tint_abgr & 0xFF00_0000) == 0 {
         tint_abgr | 0x0100_0000
     } else {
@@ -146,7 +142,6 @@ pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool 
     )
 }
 
-/// Checks whether Windows "Transparency effects" (`EnableTransparency`) is enabled.
 fn system_transparency_enabled() -> bool {
     use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -165,8 +160,6 @@ fn system_transparency_enabled() -> bool {
         !err.is_ok() || val != 0
     }
 }
-
-// --- Custom Zero-Win2D Direct2D Effect Graph Nodes for Windows.UI.Composition ---
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct BlurEffectNode {
@@ -330,7 +323,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffectNode_Impl {
     }
 }
 
-/// Manages Windows.UI.Composition visual tree for real-time shaped Desktop Backdrop Blur + D2D SwapChain.
 pub struct CompositionHost {
     _dispatcher: DispatcherQueueController,
     pub compositor: Compositor,
@@ -352,9 +344,6 @@ impl CompositionHost {
     }
 }
 
-/// A window's composed visual stack:
-///   [0] backdrop_visual (HostBackdropBrush -> GaussianBlur -> Saturation, clipped to animated rounded pill)
-///   [1] content_visual  (Direct3D 11 / Direct2D premultiplied SwapChain on top)
 pub struct IslandCompositionSurface {
     hwnd: HWND,
     _target: DesktopWindowTarget,
@@ -392,7 +381,6 @@ impl IslandCompositionSurface {
         let mut use_win10_swca_fallback = false;
         let mut win10_host_backdrop_active = false;
 
-        // Ask DWM to supply live host backdrop behind this Win32 HWND on both Win11 & Win10.
         unsafe {
             if os.is_win11() {
                 let enable = BOOL(1);
@@ -410,9 +398,6 @@ impl IslandCompositionSurface {
                     std::mem::size_of_val(&preference) as u32,
                 );
             } else {
-                // On Windows 10 (1809–22H2, e.g. Build 19045), DWMWA_USE_HOSTBACKDROPBRUSH does
-                // not exist. Without ACCENT_ENABLE_HOSTBACKDROP, CreateHostBackdropBrush() returns
-                // S_OK but samples an empty/transparent surface on Win32 HWNDs.
                 let margins = MARGINS {
                     cxLeftWidth: -1,
                     cxRightWidth: -1,
@@ -447,7 +432,6 @@ impl IslandCompositionSurface {
         root.SetSize(Vector2::new(width_px, height_px))?;
         target.SetRoot(&root)?;
 
-        // Layer 0: Live desktop backdrop under the swap chain.
         let backdrop_visual = compositor.CreateSpriteVisual()?;
         backdrop_visual.SetSize(Vector2::new(width_px, height_px))?;
         backdrop_visual.SetOpacity(0.0)?;
@@ -455,8 +439,6 @@ impl IslandCompositionSurface {
         let pill_clip_geom = compositor.CreateRoundedRectangleGeometry()?;
         pill_clip_geom.SetSize(Vector2::new(1.0, 1.0))?;
         let pill_clip = compositor.CreateGeometricClipWithGeometry(&pill_clip_geom)?;
-        // Composite the background and foreground first, then apply one soft edge.
-        // The SWCA compatibility material is outside the visual tree.
         let clips_pill = !use_win10_swca_fallback
             && root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
             && root.SetClip(&pill_clip).is_ok();
@@ -465,7 +447,6 @@ impl IslandCompositionSurface {
             backdrop_visual.SetClip(&pill_clip)?;
         }
 
-        // Layer 1: Hardware D3D11/Direct2D SwapChain Visual
         let comp_interop: ICompositorInterop = compositor.cast()?;
         let swap_unknown: windows::core::IUnknown = swap_chain.cast()?;
         let comp_surface =
@@ -508,8 +489,6 @@ impl IslandCompositionSurface {
         self.clips_pill && !self.outer_overflow
     }
 
-    /// Allows SwapChain foreground effects (e.g. the outer Toast comet border) to draw
-    /// strictly outside the pill silhouette while keeping the Acrylic backdrop clipped to `pill`.
     pub fn set_outer_overflow(&mut self, allow: bool) {
         if !self.clips_pill || self.use_win10_swca_fallback || self.side_clip.is_some() || self.side_clip_failed {
             self.outer_overflow = false;
@@ -539,7 +518,6 @@ impl IslandCompositionSurface {
         self.use_win10_swca_fallback
     }
 
-    /// Sets the unified opacity of the root composition container (both backdrop and foreground).
     pub fn set_root_opacity(&mut self, opacity: f32) {
         let clamped = opacity.clamp(0.0, 1.0);
         if (clamped - self.last_root_opacity).abs() < 0.001 {
@@ -554,7 +532,12 @@ impl IslandCompositionSurface {
         }
     }
 
-    pub fn set_side_outline(&mut self, outline: &ID2D1Geometry, scale: f32) {
+    pub fn set_side_outline(
+        &mut self,
+        shape: crate::island::side::SideShape,
+        outline: &ID2D1Geometry,
+        scale: f32,
+    ) {
         if self.outer_overflow {
             self.set_outer_overflow(false);
         }
@@ -562,7 +545,7 @@ impl IslandCompositionSurface {
             return;
         }
         let mut update = || -> Result<()> {
-            let source: IGeometrySource2D = GeometrySource(outline.clone()).into();
+            let source: IGeometrySource2D = GeometrySource(shape, outline.clone()).into();
             let path = CompositionPath::Create(&source)?;
             let transform = Matrix3x2 {
                 M11: scale,
@@ -617,7 +600,6 @@ impl IslandCompositionSurface {
         self.side_clip_failed = false;
     }
 
-    /// Resizes the composition visual tree when the island DPI scale changes.
     pub fn resize(&mut self, width_px: f32, height_px: f32) {
         let sz = Vector2::new(width_px.max(1.0), height_px.max(1.0));
         let _ = self._root.SetSize(sz);
@@ -626,7 +608,6 @@ impl IslandCompositionSurface {
         self.last_rect = (-1.0, -1.0, -1.0, -1.0, -1.0);
     }
 
-    /// Synchronizes the GPU-clipped desktop backdrop shape & optical blur/saturation with the current pill frame.
     pub fn update_pill_backdrop(
         &mut self,
         material: GlassMaterial,
@@ -740,8 +721,6 @@ impl IslandCompositionSurface {
                     if !os.is_win11() {
                         self.use_win10_swca_fallback = true;
                         self.win10_host_backdrop_active = false;
-                        // The HWND material is outside this tree. The foreground
-                        // supplies its own antialiased clip on this path.
                         if self.clips_pill {
                             let _ = self._root.SetClip(None);
                             let _ = self.backdrop_visual.SetClip(None);
@@ -775,8 +754,6 @@ impl IslandCompositionSurface {
     }
 }
 
-/// SwapChain + live HostBackdropBrush Acrylic Composition wrapper for the Settings window.
-/// Supports both Windows 11 and Windows 10 (with rounded-corner clip & SWCA fallback on Win10).
 pub struct WindowSwapChainComposition {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
@@ -826,7 +803,6 @@ impl WindowSwapChainComposition {
         let root = compositor.CreateContainerVisual()?;
         root.SetSize(Vector2::new(width_px, height_px))?;
 
-        // On Windows 10 (no DWMWA_WINDOW_CORNER_PREFERENCE), clip root visual to crisp 8dp rounded corners!
         let mut root_clip = None;
         let mut rounded_geometry = None;
         if !os.is_win11() {

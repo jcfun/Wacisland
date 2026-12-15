@@ -116,7 +116,13 @@ pub fn http_get(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<(u32, Vec<u8>)> {
-    http_request("GET", host, path, headers, None, cancel, deadline)
+    http_request("GET", host, 443, true, path, headers, None, cancel, deadline, MAX_RESPONSE_BYTES, 2900)
+}
+
+pub fn http_get_with_limit(
+    host: &str, port: u16, secure: bool, path: &str, headers: &str, cancel: &AtomicBool, deadline: Instant, max_bytes: usize,
+) -> Option<(u32, Vec<u8>)> {
+    http_request("GET", host, port, secure, path, headers, None, cancel, deadline, max_bytes, 15_000)
 }
 
 pub fn http_post(
@@ -127,17 +133,35 @@ pub fn http_post(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<(u32, Vec<u8>)> {
-    http_request("POST", host, path, headers, Some(body), cancel, deadline)
+    http_request("POST", host, 443, true, path, headers, Some(body), cancel, deadline, MAX_RESPONSE_BYTES, 2900)
 }
 
+pub fn http_post_local(
+    host: &str,
+    port: u16,
+    secure: bool,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<(u32, Vec<u8>)> {
+    http_request("POST", host, port, secure, path, headers, Some(body), cancel, deadline, MAX_RESPONSE_BYTES, 3000)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn http_request(
     method: &str,
     host: &str,
+    port: u16,
+    secure: bool,
     path: &str,
     headers: &str,
     body: Option<&[u8]>,
     cancel: &AtomicBool,
     deadline: Instant,
+    max_response_bytes: usize,
+    max_stage_timeout_ms: u128,
 ) -> Option<(u32, Vec<u8>)> {
     if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return None;
@@ -145,7 +169,7 @@ fn http_request(
     let remain_ms = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
-        .clamp(250, 2900) as i32;
+        .clamp(250, max_stage_timeout_ms) as i32;
 
     unsafe {
         let session = InternetHandle::new(WinHttpOpen(
@@ -159,10 +183,11 @@ fn http_request(
         let server = InternetHandle::new(WinHttpConnect(
             session.0,
             &HSTRING::from(host),
-            443,
+            port,
             0,
         ))?;
         let verb = if method == "POST" { w!("POST") } else { w!("GET") };
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let request = InternetHandle::new(WinHttpOpenRequest(
             server.0,
             verb,
@@ -170,7 +195,7 @@ fn http_request(
             PCWSTR::null(),
             PCWSTR::null(),
             null(),
-            WINHTTP_FLAG_SECURE,
+            flags,
         ))?;
 
         let (tx, rx) = mpsc::channel();
@@ -203,7 +228,6 @@ fn http_request(
         if previous.is_some_and(|f| f as usize == usize::MAX) {
             return None;
         }
-        // Ownership of CallbackState transfers to HANDLE_CLOSING callback.
         let _ = Box::into_raw(state);
 
         let header_wide: Vec<u16> = headers.encode_utf16().collect();
@@ -261,7 +285,7 @@ fn http_request(
                 if n == 0 {
                     break;
                 }
-                if bytes.len() + n > MAX_RESPONSE_BYTES {
+                if bytes.len() + n > max_response_bytes {
                     return None;
                 }
                 let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
@@ -272,7 +296,6 @@ fn http_request(
     }
 }
 
-/// RFC 3986 percent-encoding for URL query parameters (zero external crates).
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for &b in input.as_bytes() {
