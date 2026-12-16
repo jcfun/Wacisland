@@ -1921,13 +1921,21 @@ fn estimate_calendar_text_width(text: &str) -> f32 {
     w
 }
 
+/// Widest speed text `format_speed_compact` can produce (5 characters:
+/// `1023K`, `999M`, `12.3M`). Measuring the live rate instead would make the
+/// island resize every time the rate changes, which reads as twitching.
+const WIDEST_SPEED_SAMPLES: [&str; 3] = ["1023K", "999M", "12.3M"];
+
 /// Fixed width of the compact network slot, shared by the config-side estimate
-/// and the renderer's animated strip width. It must depend only on settings:
-/// measuring the live speed text here makes the whole island resize whenever
-/// the rate changes, which reads as twitching. `draw_speed_line` left-aligns
-/// the text inside this lane when the arrows are hidden, so no wide blank is
-/// left in front of the value.
-fn network_compact_slot_width(cfg: &AppConfig) -> f32 {
+/// and the renderer's animated strip width. It depends only on settings (and,
+/// when the arrows are hidden, on the widest speed text the font can draw),
+/// never on the live rate. `draw_speed_line` right-aligns the value, so the
+/// lane's right edge is the value's right edge and only the arrow lane - which
+/// is not drawn when `network_hide_arrows` is set - is freed.
+///
+/// `widest_text` is `(single_line_width, dual_line_width)` in DIPs; callers
+/// without a text renderer fall back to the coarse fixed table.
+fn network_compact_slot_width(cfg: &AppConfig, widest_text: Option<(f32, f32)>) -> f32 {
     if !cfg.network_widget_enabled {
         return 0.0;
     }
@@ -1949,7 +1957,34 @@ fn network_compact_slot_width(cfg: &AppConfig) -> f32 {
         }
         NetworkWidgetStyle::Minimal => 48.0,
     };
-    if cfg.network_hide_arrows { (base - 8.0).max(24.0) } else { base }
+    if !cfg.network_hide_arrows {
+        return base;
+    }
+    let Some((single_w, dual_w)) = widest_text else {
+        return (base - 8.0).max(24.0);
+    };
+    // Arrows hidden: the lane only has to fit the widest speed text plus the
+    // 2dp tail pad, so no arrow lane is reserved and no blank is left in front
+    // of the value.
+    match cfg.network_style {
+        NetworkWidgetStyle::Stacked => {
+            if single_rate { single_w + 2.0 } else { dual_w + 2.0 }
+        }
+        NetworkWidgetStyle::Inline => {
+            if single_rate {
+                single_w + 2.0
+            } else {
+                (single_w + 2.0) * 2.0 + 6.0
+            }
+        }
+        NetworkWidgetStyle::Meter => {
+            // `draw_network_widget` keeps the text lane at 32dp minimum and
+            // appends the 8dp meter bar plus its 3.5dp gap.
+            let text_w = if single_rate { single_w } else { dual_w }.max(32.0);
+            text_w + 2.0 + 11.5
+        }
+        NetworkWidgetStyle::Minimal => single_w + 2.0,
+    }
 }
 
 pub fn measure_widget_width(
@@ -1990,7 +2025,7 @@ pub fn measure_widget_width(
                 }
             }
         }
-        WidgetKind::Network => network_compact_slot_width(cfg),
+        WidgetKind::Network => network_compact_slot_width(cfg, None),
         WidgetKind::Weather => {
             if !cfg.weather_widget_enabled {
                 return 0.0;
@@ -2522,7 +2557,6 @@ pub struct WidgetRenderer {
     fmt_single_lead: IDWriteTextFormat,
     fmt_single_trail: IDWriteTextFormat,
     fmt_dual_center: IDWriteTextFormat,
-    fmt_dual_lead: IDWriteTextFormat,
     fmt_dual_trail: IDWriteTextFormat,
     fmt_micro_label: IDWriteTextFormat,
     fmt_ring_initial: IDWriteTextFormat,
@@ -2592,14 +2626,6 @@ impl WidgetRenderer {
             9.8,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_dual_lead = gpu.create_text_format(
-            font,
-            9.6,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
@@ -2754,7 +2780,6 @@ impl WidgetRenderer {
             fmt_single_lead,
             fmt_single_trail,
             fmt_dual_center,
-            fmt_dual_lead,
             fmt_dual_trail,
             fmt_micro_label,
             fmt_ring_initial,
@@ -2857,10 +2882,21 @@ impl WidgetRenderer {
             if self.compact_w_cache[idx].0 == key {
                 out[idx] = self.compact_w_cache[idx].1;
             } else {
-                // Keep the slot width purely config-driven. Measuring the
-                // current speed text here made the pill (and hence the whole
-                // island) spring back and forth several times per second.
-                let w = network_compact_slot_width(cfg);
+                // Keep the slot width independent of the live rate: measuring
+                // the current speed text here made the pill (and hence the
+                // whole island) spring back and forth several times per second.
+                // With arrows hidden the lane is sized to the widest speed text
+                // the font can draw, so the right-aligned value never leaves a
+                // blank in front of it and the island stays put.
+                let widest = if cfg.network_hide_arrows {
+                    Some((
+                        self.widest_speed_text_width(&self.fmt_single_trail),
+                        self.widest_speed_text_width(&self.fmt_dual_trail),
+                    ))
+                } else {
+                    None
+                };
+                let w = network_compact_slot_width(cfg, widest);
                 self.compact_w_cache[idx] = (key, w);
                 out[idx] = w;
             }
@@ -9604,6 +9640,16 @@ impl WidgetRenderer {
         }
     }
 
+    /// Width of the widest speed text `format_speed_compact` can produce for
+    /// the given format. It depends on the font only, never on the live rate.
+    fn widest_speed_text_width(&self, fmt: &IDWriteTextFormat) -> f32 {
+        WIDEST_SPEED_SAMPLES
+            .iter()
+            .map(|s| self.measure_text_width(s, fmt, 200.0))
+            .fold(0.0f32, f32::max)
+            .ceil()
+    }
+
     fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -10518,34 +10564,37 @@ impl WidgetRenderer {
             w: (x + w - text_x).max(16.0),
             h: line_h,
         };
-        // The slot has a fixed width. With arrows visible the value trails the
-        // glyph; with arrows hidden it starts at the lane's left edge, so keep
-        // it left-aligned there instead of pushing it against the right edge
-        // (which leaves a wide blank between the lyric zone and the value).
-        // Distinct fmt tags keep CachedText layouts correct when the setting
-        // changes at the same speed value.
-        let (fmt, fmt_tag): (&IDWriteTextFormat, u8) = if single_line {
-            if show_arrow {
-                (&self.fmt_single_trail, 7)
-            } else {
-                (&self.fmt_single_lead, 27)
-            }
-        } else if show_arrow {
-            (&self.fmt_dual_trail, 8)
+        // The value is right-aligned inside its lane, so the lane's right edge
+        // is the value's right edge: no trailing blank next to the pill. The
+        // lane width itself is fixed (see `network_compact_slot_width`), so the
+        // text can trail without moving the island.
+        let (cache, fmt, tag) = if is_up {
+            (
+                &mut self.txt_net_ul,
+                if single_line {
+                    &self.fmt_single_trail
+                } else {
+                    &self.fmt_dual_trail
+                },
+                if single_line { 7 } else { 8 },
+            )
         } else {
-            (&self.fmt_dual_lead, 28)
-        };
-        let cache = if is_up {
-            &mut self.txt_net_ul
-        } else {
-            &mut self.txt_net_dl
+            (
+                &mut self.txt_net_dl,
+                if single_line {
+                    &self.fmt_single_trail
+                } else {
+                    &self.fmt_dual_trail
+                },
+                if single_line { 7 } else { 8 },
+            )
         };
         cache.draw(
             gpu,
             dc,
             brush,
             fmt,
-            fmt_tag,
+            tag,
             val_key,
             || format_speed_compact(bps),
             rect,
@@ -11154,7 +11203,15 @@ mod tests {
                 cfg.network_show_upload = dual;
                 for hide_arrows in [false, true] {
                     cfg.network_hide_arrows = hide_arrows;
-                    let expected = network_compact_slot_width(&cfg);
+                    let widest = if hide_arrows {
+                        Some((
+                            wr.widest_speed_text_width(&wr.fmt_single_trail),
+                            wr.widest_speed_text_width(&wr.fmt_dual_trail),
+                        ))
+                    } else {
+                        None
+                    };
+                    let expected = network_compact_slot_width(&cfg, widest);
                     let mut first = None;
                     for &rx in &rates {
                         let mut snap = WidgetSnapshot::default();
@@ -11170,29 +11227,40 @@ mod tests {
     }
 
     #[test]
-    fn hidden_arrows_left_align_the_speed_text() {
+    fn hidden_arrows_only_free_the_arrow_lane() {
         use windows::Win32::Graphics::DirectWrite::{
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-            IDWriteTextFormat_Impl,
+            DWRITE_TEXT_ALIGNMENT_TRAILING, IDWriteTextFormat_Impl,
         };
         let gpu = GpuContext::new().expect("gpu");
         let dc = gpu.create_device_context(96.0).expect("dc");
-        let wr = WidgetRenderer::new(&gpu, &dc).expect("wr");
-        assert_eq!(unsafe { wr.fmt_single_lead.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_LEADING);
-        assert_eq!(unsafe { wr.fmt_dual_lead.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut wr = WidgetRenderer::new(&gpu, &dc).expect("wr");
+        // The value keeps trailing inside its lane, so no blank appears to the
+        // right of it next to the pill.
         assert_eq!(unsafe { wr.fmt_single_trail.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_TRAILING);
         assert_eq!(unsafe { wr.fmt_dual_trail.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        // The fixed hidden-arrow lane still has to fit the widest speed text.
-        let widest = format_speed_compact(999.0 * 1024.0 * 1024.0); // "999M"
-        let tw = wr.measure_text_width(&widest, &wr.fmt_single_lead, 200.0);
         let mut cfg = AppConfig::default();
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.network_style = NetworkWidgetStyle::Minimal;
         cfg.network_show_download = true;
         cfg.network_show_upload = false;
+
+        let widest = wr.widest_speed_text_width(&wr.fmt_single_trail);
+        let mut snap = WidgetSnapshot::default();
+        snap.rx_bps = 4.8 * 1024.0; // "4.8K"
+        let text_w = wr.measure_text_width(&format_speed_compact(snap.rx_bps), &wr.fmt_single_trail, 200.0);
+
+        cfg.network_hide_arrows = false;
+        let with_arrows = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Network.index()];
         cfg.network_hide_arrows = true;
-        assert!(network_compact_slot_width(&cfg) >= tw, "hidden-arrow lane too narrow: {tw}");
+        let hidden = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Network.index()];
+
+        assert!(hidden < with_arrows - 8.0, "hidden arrows must free the arrow lane: {with_arrows} -> {hidden}");
+        assert!(hidden >= text_w, "speed text must still fit: {hidden} < {text_w}");
+        assert!(
+            hidden - widest <= 2.5,
+            "lane must hug the widest speed text, no blank before the value: {hidden} vs {widest}"
+        );
     }
 
     #[test]
