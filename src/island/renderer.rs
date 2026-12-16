@@ -673,6 +673,13 @@ struct MediaHeader {
     progress: f32,
 }
 
+/// Compact insets for the primary zone when it is inserted between widget
+/// segments. The widget strip already contributes its own half-gap and bitmap
+/// padding, so the usual 6dp cover inset / 27dp visualizer reserve would leave
+/// a noticeably wider blank on both sides of the lyric/idle content.
+const SPLIT_ART_INSET: f32 = 2.0;
+const SPLIT_VIZ_INSET: f32 = 23.0;
+
 impl MediaHeader {
     fn new(
         pill: Rect,
@@ -681,6 +688,7 @@ impl MediaHeader {
         expanded_width: f32,
         show_visualizer: bool,
         has_metadata: bool,
+        split_tight: bool,
     ) -> Self {
         let t = smoothstep(38.0, 142.0, pill.h);
         // Once the width spring crosses its target, cancel the centering shift
@@ -705,8 +713,10 @@ impl MediaHeader {
         let compact_art_radius = lerp(COMPACT_ART_RADIUS, 9.0, dual_t);
         let art_size = lerp(compact_art_size, 50.0, t);
         let art_radius = lerp(compact_art_radius, 16.0, t);
+        let art_inset = if split_tight { SPLIT_ART_INSET } else { 6.0 };
+        let viz_inset = if split_tight { SPLIT_VIZ_INSET } else { 27.0 };
         let art = Rect {
-            x: pill.x + lerp(6.0, 16.0, t) - inset,
+            x: pill.x + lerp(art_inset, 16.0, t) - inset,
             y: pill.y + lerp(compact_cy - compact_art_size * 0.5, 15.0, t),
             w: art_size,
             h: art_size,
@@ -729,7 +739,7 @@ impl MediaHeader {
             h: title_h,
         };
         let visualizer = Rect {
-            x: pill.x + pill.w - lerp(27.0, 36.0, t) + inset,
+            x: pill.x + pill.w - lerp(viz_inset, 36.0, t) + inset,
             y: pill.y + lerp(compact_cy, 56.0, t),
             w: lerp(COMPACT_VIZ_W, 22.0, t),
             h: 0.0,
@@ -782,6 +792,7 @@ mod tests {
     use super::{
         side_media_width, square_crop, transition_blur_sigma, IslandLayout, MediaHeader, Rect,
         Side, SideMediaHeader, MINI_MEDIA_H, MINI_SIZE, SIDE_ITEM_INSET, SIDE_ROW_H,
+        SPLIT_ART_INSET, SPLIT_VIZ_INSET,
     };
     use crate::island::{soften_overshoot, soften_undershoot};
     use crate::physics::Spring;
@@ -893,6 +904,7 @@ mod tests {
                         326.0,
                         visualizer,
                         true,
+                        false,
                     );
                     let dt = 1.0 / fps as f32;
                     for _ in 0..fps {
@@ -917,6 +929,7 @@ mod tests {
                             326.0,
                             visualizer,
                             true,
+                            false,
                         );
                         // Mid-flight the lane necessarily follows the pill; once
                         // the spring is inside the rebound envelope the inset
@@ -966,7 +979,7 @@ mod tests {
                     w,
                     h: 28.0,
                 };
-                let header = MediaHeader::new(pill, lane_w, target, 326.0, true, true);
+                let header = MediaHeader::new(pill, lane_w, target, 326.0, true, true, false);
                 // No second sideways move: the cover travels in one direction
                 // only, then settles exactly on its final lane.
                 if let Some(prev) = prev_x {
@@ -994,6 +1007,20 @@ mod tests {
                 prev_x.unwrap()
             );
         }
+    }
+
+    #[test]
+    fn split_primary_zone_tightens_both_widget_gaps() {
+        let lane = Rect { x: 100.0, y: 10.0, w: 220.0, h: 36.0 };
+        let normal = MediaHeader::new(lane, 220.0, 220.0, 326.0, true, true, false);
+        let split = MediaHeader::new(lane, 220.0, 220.0, 326.0, true, true, true);
+
+        // Cover moves towards the leading widget segment, visualizer towards
+        // the trailing one; the lyric lane gains exactly the freed space.
+        assert_eq!(normal.art.x - split.art.x, 6.0 - SPLIT_ART_INSET);
+        assert_eq!(split.visualizer.x - normal.visualizer.x, 27.0 - SPLIT_VIZ_INSET);
+        assert!(split.title.w >= normal.title.w);
+        assert!(split.visualizer.x > split.title.x + split.title.w);
     }
 
     #[test]
@@ -2718,7 +2745,8 @@ impl IslandRenderer {
         };
         // Place the primary zone between (or after) the widget segments. `outer`
         // is the bitmap's left edge, so this matches `draw_cached_strip_split`.
-        if primary_zone_w > 0.0 && morph_t < 0.25 {
+        let split_active = primary_zone_w > 0.0 && morph_t < 0.25;
+        if split_active {
             let outer = crate::widgets::widget_split_outer_pad();
             media_pill.x = if all_left {
                 slide_pill.x + outer + strip_dip_w
@@ -2745,6 +2773,7 @@ impl IslandRenderer {
                 cfg.expanded_width,
                 cfg.show_visualizer,
                 !metadata.is_empty(),
+                split_active,
             )
         });
         let side_header = side_shape.filter(|_| media.has_session).map(|shape| {
