@@ -1921,21 +1921,53 @@ fn estimate_calendar_text_width(text: &str) -> f32 {
     w
 }
 
-/// Widest speed text `format_speed_compact` can produce (5 characters:
-/// `1023K`, `999M`, `12.3M`). Measuring the live rate instead would make the
-/// island resize every time the rate changes, which reads as twitching.
-const WIDEST_SPEED_SAMPLES: [&str; 3] = ["1023K", "999M", "12.3M"];
+/// Shortest spelling `speed_text_candidates` can produce for each magnitude
+/// (`{:.0}` digits plus a two-letter unit). The lane is sized to the widest of
+/// these so the shortest candidate never overflows it.
+const SHORTEST_SPEED_SAMPLES: [&str; 4] = ["1023B", "1024KB", "1024MB", "1024GB"];
+
+/// Every reasonable spelling of a rate: the unit may drop to a smaller one
+/// (still below 1024) and the precision and `/s` suffix may grow.
+/// `fit_speed_text` picks the one that fills its fixed-width lane best, so the
+/// blank next to the value no longer changes with the rate. Units that would
+/// render a fraction below 1 (`0.0MB`) are skipped: they read as noise.
+fn speed_text_candidates(bps: f64) -> Vec<String> {
+    let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    const UNITS: [(&str, f64); 4] = [
+        ("B", 1.0),
+        ("KB", 1024.0),
+        ("MB", 1024.0 * 1024.0),
+        ("GB", 1024.0 * 1024.0 * 1024.0),
+    ];
+    let mut out = Vec::with_capacity(UNITS.len() * 6);
+    for (unit, div) in UNITS {
+        let v = bps / div;
+        if v >= 1024.0 {
+            continue; // too large for this unit
+        }
+        if v < 1.0 && !(bps == 0.0 && unit == "B") {
+            continue; // never render "0.0MB" or "0KB"
+        }
+        for decimals in [0usize, 1, 2] {
+            let num = format!("{v:.decimals$}");
+            out.push(format!("{num}{unit}"));
+            out.push(format!("{num}{unit}/s"));
+        }
+    }
+    out
+}
 
 /// Fixed width of the compact network slot, shared by the config-side estimate
-/// and the renderer's animated strip width. It depends only on settings (and,
-/// when the arrows are hidden, on the widest speed text the font can draw),
-/// never on the live rate. `draw_speed_line` right-aligns the value, so the
-/// lane's right edge is the value's right edge and only the arrow lane - which
-/// is not drawn when `network_hide_arrows` is set - is freed.
+/// and the renderer's animated strip width. It depends only on settings and on
+/// the font - never on the live rate - so the island does not resize while the
+/// rate changes. `draw_speed_line` right-aligns the value inside the lane and
+/// `fit_speed_text` picks the spelling that fills the lane, so neither a blank
+/// in front of the value nor one behind it keeps changing.
 ///
-/// `widest_text` is `(single_line_width, dual_line_width)` in DIPs; callers
-/// without a text renderer fall back to the coarse fixed table.
-fn network_compact_slot_width(cfg: &AppConfig, widest_text: Option<(f32, f32)>) -> f32 {
+/// `lane_text` is `(single_line_width, dual_line_width)` of the shortest speed
+/// spelling in DIPs; callers without a text renderer fall back to the coarse
+/// fixed table.
+fn network_compact_slot_width(cfg: &AppConfig, lane_text: Option<(f32, f32)>) -> f32 {
     if !cfg.network_widget_enabled {
         return 0.0;
     }
@@ -1957,34 +1989,34 @@ fn network_compact_slot_width(cfg: &AppConfig, widest_text: Option<(f32, f32)>) 
         }
         NetworkWidgetStyle::Minimal => 48.0,
     };
-    if !cfg.network_hide_arrows {
-        return base;
-    }
-    let Some((single_w, dual_w)) = widest_text else {
-        return (base - 8.0).max(24.0);
+    let Some((single_w, dual_w)) = lane_text else {
+        return if cfg.network_hide_arrows { (base - 8.0).max(24.0) } else { base };
     };
-    // Arrows hidden: the lane only has to fit the widest speed text plus the
-    // 2dp tail pad, so no arrow lane is reserved and no blank is left in front
-    // of the value.
-    match cfg.network_style {
+    // `draw_speed_line` starts the text 8dp into the lane when the arrow glyph
+    // is drawn, and always keeps a 2dp tail pad.
+    let arrow = if cfg.network_hide_arrows { 0.0 } else { 8.0 };
+    let single_lane = single_w + arrow + 2.0;
+    let dual_lane = dual_w + arrow + 2.0;
+    let computed = match cfg.network_style {
         NetworkWidgetStyle::Stacked => {
-            if single_rate { single_w + 2.0 } else { dual_w + 2.0 }
+            if single_rate { single_lane } else { dual_lane }
         }
         NetworkWidgetStyle::Inline => {
             if single_rate {
-                single_w + 2.0
+                single_lane
             } else {
-                (single_w + 2.0) * 2.0 + 6.0
+                single_lane * 2.0 + 6.0
             }
         }
         NetworkWidgetStyle::Meter => {
             // `draw_network_widget` keeps the text lane at 32dp minimum and
             // appends the 8dp meter bar plus its 3.5dp gap.
-            let text_w = if single_rate { single_w } else { dual_w }.max(32.0);
-            text_w + 2.0 + 11.5
+            let text_w = if single_rate { single_lane } else { dual_lane }.max(32.0);
+            text_w + 11.5
         }
-        NetworkWidgetStyle::Minimal => single_w + 2.0,
-    }
+        NetworkWidgetStyle::Minimal => single_lane,
+    };
+    if cfg.network_hide_arrows { computed } else { computed.max(base) }
 }
 
 pub fn measure_widget_width(
@@ -2885,18 +2917,13 @@ impl WidgetRenderer {
                 // Keep the slot width independent of the live rate: measuring
                 // the current speed text here made the pill (and hence the
                 // whole island) spring back and forth several times per second.
-                // With arrows hidden the lane is sized to the widest speed text
-                // the font can draw, so the right-aligned value never leaves a
-                // blank in front of it and the island stays put.
-                let widest = if cfg.network_hide_arrows {
-                    Some((
-                        self.widest_speed_text_width(&self.fmt_single_trail),
-                        self.widest_speed_text_width(&self.fmt_dual_trail),
-                    ))
-                } else {
-                    None
-                };
-                let w = network_compact_slot_width(cfg, widest);
+                // The lane is sized to the shortest speed spelling, and
+                // `fit_speed_text` later picks a longer spelling that fills it.
+                let lane = (
+                    self.shortest_speed_lane_width(&self.fmt_single_trail),
+                    self.shortest_speed_lane_width(&self.fmt_dual_trail),
+                );
+                let w = network_compact_slot_width(cfg, Some(lane));
                 self.compact_w_cache[idx] = (key, w);
                 out[idx] = w;
             }
@@ -9640,14 +9667,34 @@ impl WidgetRenderer {
         }
     }
 
-    /// Width of the widest speed text `format_speed_compact` can produce for
-    /// the given format. It depends on the font only, never on the live rate.
-    fn widest_speed_text_width(&self, fmt: &IDWriteTextFormat) -> f32 {
-        WIDEST_SPEED_SAMPLES
+    /// Width of the shortest speed spelling (`speed_text_candidates`) in the
+    /// given format. It depends on the font only, never on the live rate.
+    fn shortest_speed_lane_width(&self, fmt: &IDWriteTextFormat) -> f32 {
+        SHORTEST_SPEED_SAMPLES
             .iter()
             .map(|s| self.measure_text_width(s, fmt, 200.0))
             .fold(0.0f32, f32::max)
             .ceil()
+    }
+
+    /// Pick the spelling that fills `avail` best: the widest candidate that
+    /// still fits, falling back to the narrowest one. The lane width is fixed,
+    /// so this keeps the blank next to the value from changing with the rate.
+    fn fit_speed_text(&self, bps: f64, fmt: &IDWriteTextFormat, avail: f32) -> String {
+        let mut best: Option<(f32, String)> = None;
+        let mut narrowest: Option<(f32, String)> = None;
+        for cand in speed_text_candidates(bps) {
+            let w = self.measure_text_width(&cand, fmt, 200.0);
+            if narrowest.as_ref().map_or(true, |(nw, _)| w < *nw - 0.01) {
+                narrowest = Some((w, cand.clone()));
+            }
+            if w <= avail && best.as_ref().map_or(true, |(bw, _)| w > *bw + 0.01) {
+                best = Some((w, cand));
+            }
+        }
+        best.or(narrowest)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| format_speed_compact(bps))
     }
 
     fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
@@ -10557,7 +10604,7 @@ impl WidgetRenderer {
         } else {
             (cy - 11.4 * 0.5 - 0.2, 11.4)
         };
-        let val_key = speed_cache_key(bps);
+        let val_key = speed_text_key(bps);
         let rect = Rect {
             x: text_x,
             y: line_y,
@@ -10568,26 +10615,19 @@ impl WidgetRenderer {
         // is the value's right edge: no trailing blank next to the pill. The
         // lane width itself is fixed (see `network_compact_slot_width`), so the
         // text can trail without moving the island.
-        let (cache, fmt, tag) = if is_up {
-            (
-                &mut self.txt_net_ul,
-                if single_line {
-                    &self.fmt_single_trail
-                } else {
-                    &self.fmt_dual_trail
-                },
-                if single_line { 7 } else { 8 },
-            )
+        let fmt = if single_line {
+            &self.fmt_single_trail
         } else {
-            (
-                &mut self.txt_net_dl,
-                if single_line {
-                    &self.fmt_single_trail
-                } else {
-                    &self.fmt_dual_trail
-                },
-                if single_line { 7 } else { 8 },
-            )
+            &self.fmt_dual_trail
+        };
+        let tag = if single_line { 7 } else { 8 };
+        // Pick the spelling that fills the lane (`4.8KB/s`, `512B`, ...) so the
+        // blank in front of the value stops changing with the rate.
+        let text = self.fit_speed_text(bps, fmt, rect.w);
+        let cache = if is_up {
+            &mut self.txt_net_ul
+        } else {
+            &mut self.txt_net_dl
         };
         cache.draw(
             gpu,
@@ -10596,7 +10636,7 @@ impl WidgetRenderer {
             fmt,
             tag,
             val_key,
-            || format_speed_compact(bps),
+            || text,
             rect,
             text_col,
         );
@@ -10737,6 +10777,14 @@ fn battery_semantic_color(percent: u8, charging: bool, is_dark: bool, alpha: f32
     }
 }
 
+/// Fine-grained key for the rendered speed text. `fit_speed_text` can pick a
+/// spelling with more digits than `format_speed_compact` would show, so the
+/// coarse `speed_cache_key` is not enough to invalidate the text layout.
+fn speed_text_key(bps: f64) -> u64 {
+    let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    (bps.min(1.0e15) * 100.0).round() as u64
+}
+
 fn speed_cache_key(bps: f64) -> u64 {
     let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
     const KB: f64 = 1024.0;
@@ -10803,8 +10851,8 @@ fn compute_widget_cache_key(
         }
     }
     if cfg.network_widget_enabled {
-        mix(&mut h, speed_cache_key(snap.rx_bps));
-        mix(&mut h, speed_cache_key(snap.tx_bps));
+        mix(&mut h, speed_text_key(snap.rx_bps));
+        mix(&mut h, speed_text_key(snap.tx_bps));
     }
     if cfg.weather_widget_enabled {
         mix(&mut h, cfg.weather_primary_layout as u64);
@@ -11203,15 +11251,11 @@ mod tests {
                 cfg.network_show_upload = dual;
                 for hide_arrows in [false, true] {
                     cfg.network_hide_arrows = hide_arrows;
-                    let widest = if hide_arrows {
-                        Some((
-                            wr.widest_speed_text_width(&wr.fmt_single_trail),
-                            wr.widest_speed_text_width(&wr.fmt_dual_trail),
-                        ))
-                    } else {
-                        None
-                    };
-                    let expected = network_compact_slot_width(&cfg, widest);
+                    let lane = (
+                        wr.shortest_speed_lane_width(&wr.fmt_single_trail),
+                        wr.shortest_speed_lane_width(&wr.fmt_dual_trail),
+                    );
+                    let expected = network_compact_slot_width(&cfg, Some(lane));
                     let mut first = None;
                     for &rx in &rates {
                         let mut snap = WidgetSnapshot::default();
@@ -11245,21 +11289,82 @@ mod tests {
         cfg.network_show_download = true;
         cfg.network_show_upload = false;
 
-        let widest = wr.widest_speed_text_width(&wr.fmt_single_trail);
+        let lane = wr.shortest_speed_lane_width(&wr.fmt_single_trail);
         let mut snap = WidgetSnapshot::default();
-        snap.rx_bps = 4.8 * 1024.0; // "4.8K"
-        let text_w = wr.measure_text_width(&format_speed_compact(snap.rx_bps), &wr.fmt_single_trail, 200.0);
+        snap.rx_bps = 4.8 * 1024.0;
 
         cfg.network_hide_arrows = false;
         let with_arrows = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Network.index()];
         cfg.network_hide_arrows = true;
         let hidden = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Network.index()];
 
-        assert!(hidden < with_arrows - 8.0, "hidden arrows must free the arrow lane: {with_arrows} -> {hidden}");
-        assert!(hidden >= text_w, "speed text must still fit: {hidden} < {text_w}");
         assert!(
-            hidden - widest <= 2.5,
-            "lane must hug the widest speed text, no blank before the value: {hidden} vs {widest}"
+            with_arrows - hidden >= 7.9,
+            "hidden arrows must free the arrow lane: {with_arrows} -> {hidden}"
+        );
+        assert!(
+            (hidden - lane - 2.0).abs() < 0.01,
+            "lane must hug the shortest speed spelling, no arrow lane reserved: {hidden} vs {lane}"
+        );
+        let fitted = wr.fit_speed_text(snap.rx_bps, &wr.fmt_single_trail, hidden);
+        let fitted_w = wr.measure_text_width(&fitted, &wr.fmt_single_trail, 200.0);
+        assert!(fitted_w <= hidden, "fitted text must fit the lane: {fitted} ({fitted_w}) > {hidden}");
+    }
+
+    #[test]
+    fn speed_text_fills_the_lane_so_the_blank_stays_put() {
+        let gpu = GpuContext::new().expect("gpu");
+        let dc = gpu.create_device_context(96.0).expect("dc");
+        let mut wr = WidgetRenderer::new(&gpu, &dc).expect("wr");
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        cfg.network_style = NetworkWidgetStyle::Minimal;
+        cfg.network_show_download = true;
+        cfg.network_show_upload = false;
+        cfg.network_hide_arrows = true;
+        let mut snap = WidgetSnapshot::default();
+        snap.rx_bps = 0.0;
+        let lane = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Network.index()];
+
+        let rates = [
+            0.0,
+            512.0,
+            4.8 * 1024.0,
+            128.0 * 1024.0,
+            999.0 * 1024.0,
+            4.2 * 1024.0 * 1024.0,
+            999.0 * 1024.0 * 1024.0,
+            1.25 * 1024.0 * 1024.0 * 1024.0,
+        ];
+        let mut blanks = Vec::new();
+        let mut spellings = Vec::new();
+        for &rx in &rates {
+            let text = wr.fit_speed_text(rx, &wr.fmt_single_trail, lane);
+            let w = wr.measure_text_width(&text, &wr.fmt_single_trail, 200.0);
+            assert!(w <= lane, "text must fit the fixed lane: {text} ({w}) > {lane}");
+            blanks.push(lane - w);
+            spellings.push(text);
+        }
+        let min_blank = blanks.iter().cloned().fold(f32::MAX, f32::min);
+        let max_blank = blanks.iter().cloned().fold(0.0f32, f32::max);
+        // Values that already fill the lane with digits (999MB) cannot grow a
+        // `/s` suffix, so allow about one and a half digits of slack.
+        assert!(
+            max_blank - min_blank <= 12.0,
+            "blank must stay roughly constant: {blanks:?} for {spellings:?}"
+        );
+        // Units are allowed to move so short values still fill the lane, and
+        // nothing below 1 is ever rendered.
+        let units: std::collections::HashSet<&str> = spellings
+            .iter()
+            .map(|s| s.trim_end_matches("/s").trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+            .collect();
+        assert!(units.len() >= 3, "expected the unit to adapt to the value: {spellings:?}");
+        let degenerate = ["0KB", "0MB", "0GB", "0.0KB", "0.0MB", "0.0GB", "0.00KB", "0.00MB", "0.00GB"];
+        assert!(
+            spellings.iter().all(|s| !degenerate.iter().any(|d| s.starts_with(d))),
+            "no degenerate spellings: {spellings:?}"
         );
     }
 
