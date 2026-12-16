@@ -2688,7 +2688,8 @@ impl IslandRenderer {
         let primary_zone_w = if placement != crate::widgets::PrimaryZonePlacement::Leftmost
             && widget_anim.ext_width > 0.1
         {
-            crate::widgets::widget_split_primary_width(slide_pill.w, strip_dip_w).max(72.0)
+            crate::widgets::widget_split_primary_width(slide_pill.w, strip_dip_w)
+                .max(crate::widgets::WIDGET_SPLIT_PRIMARY_MIN_W)
         } else {
             0.0
         };

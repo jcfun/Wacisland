@@ -3510,10 +3510,18 @@ impl IslandWindow {
                 let ext =
                     crate::widgets::measure_widgets_extension_width_from(cfg, &widget_widths);
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
-                (
-                    (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
-                    base,
-                )
+                let mut w = (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0);
+                // With the lyric/idle zone inserted among widgets, the renderer
+                // reserves a fixed minimum lane for it. Very short idle content
+                // ("仅时间") otherwise leaves the pill too narrow and the
+                // trailing widget segment overflows the right island edge.
+                if cfg.primary_zone_enabled && cfg.primary_zone_order_clamped() > 0 {
+                    let content =
+                        crate::widgets::measure_widgets_content_width_from(cfg, &widget_widths);
+                    let dip_w = crate::widgets::widget_strip_dip_width(content);
+                    w = w.max(crate::widgets::widget_split_min_pill_width(dip_w));
+                }
+                (w, base)
             }
         } else {
             (base_compact_width, base_compact_width)

@@ -1860,6 +1860,21 @@ pub fn widget_split_group_x(pill: Rect) -> f32 {
 pub fn widget_split_primary_width(pill_w: f32, dip_w: f32) -> f32 {
     (pill_w - widget_split_outer_pad() * 2.0 - dip_w).max(0.0)
 }
+
+/// The renderer never lets the inserted primary zone get narrower than this,
+/// otherwise short lyric/idle text (e.g. the "仅时间" clock) is clipped.
+pub const WIDGET_SPLIT_PRIMARY_MIN_W: f32 = 72.0;
+
+/// Smallest island width that fits the whole strip plus the minimum primary
+/// lane with symmetric padding. Without this floor a short idle clock makes the
+/// pill too narrow: the renderer still reserves `WIDGET_SPLIT_PRIMARY_MIN_W`
+/// for the primary zone, so the trailing widget segment is pushed past the
+/// island's right edge and the rightmost item is cut off.
+#[inline]
+pub fn widget_split_min_pill_width(dip_w: f32) -> f32 {
+    widget_split_outer_pad() * 2.0 + dip_w + WIDGET_SPLIT_PRIMARY_MIN_W
+}
+
 /// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
 /// so every single-line widget text sits on the exact same optical baseline as lyrics!
 const SINGLE_LINE_H: f32 = 17.0;
@@ -10968,7 +10983,7 @@ mod tests {
         let dip_w = widget_strip_dip_width(content_w);
         let outer = widget_split_outer_pad();
         assert_eq!(outer, WIDGET_STRIP_RIGHT_PAD - WIDGET_STRIP_BITMAP_PAD);
-        let primary_w = widget_split_primary_width(pill.w, dip_w).max(72.0);
+        let primary_w = widget_split_primary_width(pill.w, dip_w).max(WIDGET_SPLIT_PRIMARY_MIN_W);
         let group_x = widget_split_group_x(pill);
 
         // The bitmap must start inside the island, and widget content must keep
@@ -10979,7 +10994,37 @@ mod tests {
         let right_content = pill.x + pill.w - (group_right - WIDGET_STRIP_BITMAP_PAD);
         assert_eq!(left_content, WIDGET_STRIP_RIGHT_PAD);
         assert_eq!(right_content, WIDGET_STRIP_RIGHT_PAD);
-        assert!(primary_w > 72.0);
+        assert!(primary_w > WIDGET_SPLIT_PRIMARY_MIN_W);
+    }
+
+    #[test]
+    fn short_idle_content_widens_pill_so_trailing_widget_stays_visible() {
+        // "仅时间" idle clock yields a very short primary lane. Without the
+        // minimum pill width, forcing the 72dp lane pushes the last widget out.
+        let content_w = 96.0;
+        let dip_w = widget_strip_dip_width(content_w);
+        let short_base = 52.0;
+        let ext = WIDGET_STRIP_LEADING_GAP + content_w + WIDGET_STRIP_RIGHT_PAD;
+        let narrow = short_base + ext;
+        let min_pill = widget_split_min_pill_width(dip_w);
+        assert!(narrow < min_pill);
+
+        let clamped = widget_split_primary_width(narrow, dip_w)
+            .max(WIDGET_SPLIT_PRIMARY_MIN_W);
+        let group_x = widget_split_group_x(Rect { x: 100.0, y: 10.0, w: narrow, h: 28.0 });
+        assert!(group_x + dip_w + clamped > 100.0 + narrow - widget_split_outer_pad());
+
+        // Enforcing the floor makes the lane exactly 72dp and restores the
+        // symmetric right padding, so no widget is clipped.
+        let pill = Rect { x: 100.0, y: 10.0, w: narrow.max(min_pill), h: 28.0 };
+        let primary_w = widget_split_primary_width(pill.w, dip_w)
+            .max(WIDGET_SPLIT_PRIMARY_MIN_W);
+        assert_eq!(primary_w, WIDGET_SPLIT_PRIMARY_MIN_W);
+        let group_right = widget_split_group_x(pill) + dip_w + primary_w;
+        assert_eq!(
+            pill.x + pill.w - (group_right - WIDGET_STRIP_BITMAP_PAD),
+            WIDGET_STRIP_RIGHT_PAD
+        );
     }
 
     #[test]
@@ -10991,7 +11036,7 @@ mod tests {
         anim.slot_w = [40.0; WidgetKind::COUNT];
         anim.slot_x = [0.0, 44.0, 88.0, 132.0, 176.0, 220.0, 264.0, 308.0, 352.0];
         let dip_w = widget_strip_dip_width(anim.content_width);
-        let primary_w = widget_split_primary_width(pill.w, dip_w).max(72.0);
+        let primary_w = widget_split_primary_width(pill.w, dip_w).max(WIDGET_SPLIT_PRIMARY_MIN_W);
 
         // All widgets before the primary zone: hit rects start at the same
         // bitmap origin the renderer draws from (half-gap expands the zone).
