@@ -205,16 +205,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::Layout,
-        "暂时隐藏灵动岛",
-        "隐藏灵动岛显示，可通过托盘菜单或快捷键恢复",
-    ),
-    (
-        SettingsTab::Layout,
-        "隐藏快捷键",
-        "录制组合键后，按下即可暂时隐藏或恢复灵动岛",
-    ),
-    (
-        SettingsTab::Layout,
         "功能组件展开",
         "关闭后悬停或点击只展开媒体或待机卡片",
     ),

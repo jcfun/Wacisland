@@ -1039,7 +1039,6 @@ pub enum ResetField {
     CollapseTrigger,
     MousePassthrough,
     PassthroughHotkey,
-    Hidden,
     HotkeyToggleVisible,
     HotkeyToggleExpand,
     GameModeProcesses,
@@ -1199,7 +1198,6 @@ impl ResetField {
             }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey != def.passthrough_hotkey,
-            Self::Hidden => cfg.hidden != def.hidden,
             Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible != def.hotkey_toggle_visible,
             Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand != def.hotkey_toggle_expand,
             Self::GameModeProcesses => cfg.game_mode_processes != def.game_mode_processes,
@@ -1416,7 +1414,6 @@ impl ResetField {
             }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey = def.passthrough_hotkey,
-            Self::Hidden => cfg.hidden = def.hidden,
             Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible.clear(),
             Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand.clear(),
             Self::GameModeProcesses => cfg.game_mode_processes = def.game_mode_processes,
@@ -1604,7 +1601,6 @@ pub enum ControlId {
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
     BtnPassthroughHotkey,
-    ToggleHidden,
     BtnHotkeyToggleVisible,
     BtnHotkeyToggleExpand,
     ToggleWidgetExpand,
@@ -2934,11 +2930,6 @@ impl SettingsWindow {
                 self.search_focused = false;
                 self.focused_input = None;
                 SettingsAction::None
-            }
-            ControlId::ToggleHidden => {
-                cfg.hidden = !cfg.hidden;
-                logger::info("SETTINGS", &format!("Hidden -> {}", cfg.hidden));
-                SettingsAction::ConfigChanged
             }
             ControlId::BtnHotkeyToggleVisible => {
                 self.focused_input = None;
@@ -5351,7 +5342,7 @@ impl SettingsWindow {
         let side = cfg.island_position.is_side();
         let width_row = if side { 1.0 } else { 2.0 };
         let card_mon_h = row_h;
-        let card1_h = row_h * 6.0;
+        let card1_h = row_h * 5.0;
         let card2_h = row_h * (width_row + 3.0);
         let card3_h = row_h * 2.0;
 
@@ -5475,33 +5466,7 @@ impl SettingsWindow {
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
-        // Same switch as the "暂时隐藏灵动岛" entry in the tray menu.
-        let r_hide = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r_hide, IconKind::Eye,
-            "暂时隐藏灵动岛",
-            "隐藏灵动岛显示，可通过托盘菜单或快捷键恢复",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let tg_hide = Rect {
-            x: r_hide.x + r_hide.w - 78.0,
-            y: r_hide.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleHidden, tg_hide);
-        draw_toggle(
-            &self.dc,
-            tg_hide,
-            cfg.hidden,
-            self.hovered == Some(ControlId::ToggleHidden),
-            theme,
-        );
-        self.push_reset_btn_clipped(r_hide, ResetField::Hidden, cfg, theme, view_top);
-
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
-
-        let r_we = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let r_we = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
@@ -5524,9 +5489,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
-        let r1 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
+        let r1 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         let ew = self.dropdown_width(DropdownKind::ExpandTrigger, 180.0);
         let edw = self.dropdown_width(DropdownKind::ExpandDelay, 120.0);
         draw_setting_row_header(
@@ -5540,9 +5505,9 @@ impl SettingsWindow {
         self.draw_inline_dropdown(dd_exp, DropdownKind::ExpandTrigger, DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 5.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
 
-        let r2 = Rect { x: card1.x, y: card1.y + row_h * 5.0, w: card1.w, h: row_h };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
         let cw2 = self.dropdown_width(DropdownKind::CollapseTrigger, 180.0);
         let cdw = self.dropdown_width(DropdownKind::CollapseDelay, 120.0);
         draw_setting_row_header(
