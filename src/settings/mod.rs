@@ -5,14 +5,15 @@ mod search;
 mod splash;
 
 use input::{
-    is_disallowed_single_line_char, read_clipboard_unicode, sanitize_paste_text, text_backspace,
-    text_delete_forward, text_insert_str, text_move_caret, text_selected_slice,
-    text_selection_range, write_clipboard_unicode,
+    is_disallowed_single_line_char, mask_secret_display, read_clipboard_unicode,
+    sanitize_paste_text, text_backspace, text_delete_forward, text_insert_str, text_move_caret,
+    text_selected_slice, text_selection_range, write_clipboard_unicode,
 };
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result};
+use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -41,7 +42,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic,
     KillTimer, LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN,
+    SetWindowPos, SetWindowTextW, ShowWindow, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
@@ -50,7 +51,7 @@ use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::{LocalScheduleItem, ScheduleRepeat};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
-    AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
+    AppConfig, AppLanguage, AutoHideAction, CollapseTrigger, ExpandTrigger, FullscreenBehavior, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
     ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
@@ -69,8 +70,9 @@ use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
-    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
-    draw_toggle_disabled, fill_rr, stroke_rr, Theme, DROPDOWN_ITEM_GAP,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_layout_s,
+    draw_text_raw_s, draw_text_s, draw_toggle, draw_toggle_disabled, fill_rr, stroke_rr, Theme,
+    DROPDOWN_ITEM_GAP,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -180,6 +182,7 @@ pub enum DropdownKind {
     PrimaryExpandMode,
     ClockExpandMode,
     ClockStyle,
+    ClockAlarmRingtone,
     ClockPomoFocus,
     ClockPomoShortBreak,
     ClockPomoLongBreak,
@@ -192,6 +195,10 @@ pub enum DropdownKind {
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
+    FullscreenBehavior,
+    GameProcessPicker,
+    MediaKeptWidgets,
+    Language,
     UiFont,
 }
 
@@ -226,6 +233,19 @@ impl DropdownKind {
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::TargetMonitor => &["跟随主显示器"],
             Self::SmtcSession => &["暂无活跃会话"],
+            Self::FullscreenBehavior => &["不隐藏", "游戏模式", "全部隐藏"],
+            Self::GameProcessPicker => &["暂无可用窗口"],
+            Self::MediaKeptWidgets => &[
+                "资源监控",
+                "网络监控",
+                "实时天气",
+                "剪贴板",
+                "设备电量",
+                "日历日程",
+                "时钟计时",
+                "Agent 监控",
+                "文件中转站",
+            ],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
             Self::LyricTransition => &[
@@ -234,6 +254,7 @@ impl DropdownKind {
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
                 "上滑位移 + 逐字 + 模糊",
+                "上滑位移 + 逐字放大",
                 "逐句轮播",
             ],
             Self::WeatherProvider => &[
@@ -291,12 +312,14 @@ impl DropdownKind {
             Self::AiQuotaExpandedStyle => &["双窗详情", "多平台总览"],
             Self::AiQuotaRefreshInterval => &["每 30 秒", "每 1 分钟", "每 2 分钟", "每 5 分钟"],
             Self::ClockStyle => &["智能动态", "极简时间", "双时区"],
+            Self::ClockAlarmRingtone => &crate::clock::AlarmRingtone::LABELS_ZH,
             Self::ClockPomoFocus => &["15 分钟", "20 分钟", "25 分钟", "30 分钟", "45 分钟", "60 分钟"],
             Self::ClockPomoShortBreak => &["3 分钟", "5 分钟", "10 分钟", "15 分钟"],
             Self::ClockPomoLongBreak => &["10 分钟", "15 分钟", "20 分钟", "30 分钟"],
             Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
             Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
+            Self::Language => &["跟随系统", "简体中文", "繁體中文", "English"],
             Self::UiFont => &["系统默认"],
         }
     }
@@ -376,6 +399,14 @@ impl DropdownKind {
                 .unwrap_or(0),
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
+            Self::FullscreenBehavior => match cfg.fullscreen_behavior { FullscreenBehavior::Off => 0, FullscreenBehavior::GameMode => 1, FullscreenBehavior::HideAll => 2 },
+            Self::GameProcessPicker | Self::MediaKeptWidgets => 0,
+            Self::Language => match cfg.language {
+                AppLanguage::Auto => 0,
+                AppLanguage::ZhCn => 1,
+                AppLanguage::ZhTw => 2,
+                AppLanguage::EnUs => 3,
+            },
             Self::UiFont => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -393,7 +424,8 @@ impl DropdownKind {
                 LyricTransition::Blur => 2,
                 LyricTransition::SlideWave => 3,
                 LyricTransition::SlideWaveBlur => 4,
-                LyricTransition::LineCarousel => 5,
+                LyricTransition::SlideWaveScale => 5,
+                LyricTransition::LineCarousel => 6,
             },
             Self::WeatherProvider => WeatherProvider::ALL
                 .iter()
@@ -462,6 +494,7 @@ impl DropdownKind {
                 .position(|&m| m == cfg.clock_expand_mode)
                 .unwrap_or(0),
             Self::ClockStyle => cfg.clock_style.to_index(),
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone.to_index(),
             Self::ClockPomoFocus => nearest_preset_index(&[15, 20, 25, 30, 45, 60], cfg.clock_pomo_focus_min),
             Self::ClockPomoShortBreak => nearest_preset_index(&[3, 5, 10, 15], cfg.clock_pomo_short_break_min),
             Self::ClockPomoLongBreak => nearest_preset_index(&[10, 15, 20, 30], cfg.clock_pomo_long_break_min),
@@ -645,7 +678,11 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu => {}
+            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu | Self::GameProcessPicker | Self::MediaKeptWidgets => {}
+            Self::FullscreenBehavior => {
+                let v = match idx { 1 => FullscreenBehavior::GameMode, 2 => FullscreenBehavior::HideAll, _ => FullscreenBehavior::Off };
+                if cfg.fullscreen_behavior != v { cfg.fullscreen_behavior = v; return true; }
+            }
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
                     LyricSourceMode::Auto
@@ -686,6 +723,7 @@ impl DropdownKind {
                     2 => LyricTransition::Blur,
                     3 => LyricTransition::SlideWave,
                     4 => LyricTransition::SlideWaveBlur,
+                    5 => LyricTransition::SlideWaveScale,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
@@ -844,6 +882,13 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::ClockAlarmRingtone => {
+                let v = crate::clock::AlarmRingtone::from_index(idx);
+                if cfg.clock_alarm_ringtone != v {
+                    cfg.clock_alarm_ringtone = v;
+                    return true;
+                }
+            }
             Self::ClockPomoFocus => {
                 const P: [u32; 6] = [15, 20, 25, 30, 45, 60];
                 if let Some(&v) = P.get(idx) {
@@ -923,10 +968,29 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::Language => {
+                let v = match idx {
+                    1 => AppLanguage::ZhCn,
+                    2 => AppLanguage::ZhTw,
+                    3 => AppLanguage::EnUs,
+                    _ => AppLanguage::Auto,
+                };
+                if cfg.language != v {
+                    cfg.language = v;
+                    crate::i18n::set_language(v);
+                    return true;
+                }
+            }
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    ToggleVisible,
+    ToggleExpand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,6 +1000,7 @@ pub enum ResetField {
     HideFromCapture,
     ClipboardAutoPaste,
     AutoCheckUpdates,
+    Language,
     UiFont,
     ToastEnabled,
     ToastCometBorder,
@@ -959,6 +1024,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
+    HideWidgetsDuringMedia,
     AutoHideAction,
     IdleContent,
     IdleDateTime,
@@ -974,7 +1040,9 @@ pub enum ResetField {
     MousePassthrough,
     PassthroughHotkey,
     Hidden,
-    HideHotkey,
+    HotkeyToggleVisible,
+    HotkeyToggleExpand,
+    GameModeProcesses,
     WidgetExpandEnabled,
     TargetMonitor,
     IslandPosition,
@@ -1014,6 +1082,10 @@ pub enum ResetField {
     ClockWidgetEnabled,
     ClockStyle,
     ClockAlarmSound,
+    ClockAlarmRingtone,
+    ClockAlarmCustomAudio,
+    ClockAlarmVolume,
+    ClockWorldCities,
     ClockPomoFocus,
     ClockPomoShortBreak,
     ClockPomoLongBreak,
@@ -1032,10 +1104,11 @@ impl ResetField {
         let def = AppConfig::default();
         match self {
             Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
-            Self::HideInFullscreen => cfg.hide_in_fullscreen,
+            Self::HideInFullscreen => cfg.fullscreen_behavior != def.fullscreen_behavior,
             Self::HideFromCapture => cfg.hide_from_capture,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
+            Self::Language => cfg.language != def.language,
             Self::UiFont => {
                 cfg.ui_font_family != def.ui_font_family
                     || cfg.ui_font_size_px != def.ui_font_size_px
@@ -1090,6 +1163,10 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
+            Self::HideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media != def.hide_widgets_during_media
+                    || cfg.media_kept_widgets != def.media_kept_widgets
+            }
             Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1123,7 +1200,9 @@ impl ResetField {
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey != def.passthrough_hotkey,
             Self::Hidden => cfg.hidden != def.hidden,
-            Self::HideHotkey => cfg.hide_hotkey != def.hide_hotkey,
+            Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible != def.hotkey_toggle_visible,
+            Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand != def.hotkey_toggle_expand,
+            Self::GameModeProcesses => cfg.game_mode_processes != def.game_mode_processes,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled != def.widget_expand_enabled,
             Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
@@ -1206,6 +1285,13 @@ impl ResetField {
             }
             Self::ClockStyle => cfg.clock_style != def.clock_style,
             Self::ClockAlarmSound => cfg.clock_alarm_sound != def.clock_alarm_sound,
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone != def.clock_alarm_ringtone,
+            Self::ClockAlarmCustomAudio => !cfg.clock_alarm_custom_path.is_empty(),
+            Self::ClockAlarmVolume => cfg.clock_alarm_volume_percent != def.clock_alarm_volume_percent,
+            Self::ClockWorldCities => {
+                cfg.clock_world_cities != def.clock_world_cities
+                    || cfg.clock_default_city != def.clock_default_city
+            }
             Self::ClockPomoFocus => cfg.clock_pomo_focus_min != def.clock_pomo_focus_min,
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min != def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min != def.clock_pomo_long_break_min,
@@ -1235,9 +1321,13 @@ impl ResetField {
         let def = AppConfig::default();
         match self {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
-            Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
+            Self::HideInFullscreen => cfg.fullscreen_behavior = def.fullscreen_behavior,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
+            Self::Language => {
+                cfg.language = def.language;
+                crate::i18n::set_language(cfg.language);
+            }
             Self::UiFont => {
                 cfg.ui_font_family = def.ui_font_family;
                 cfg.ui_font_size_px = def.ui_font_size_px;
@@ -1288,6 +1378,10 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
+            Self::HideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media = def.hide_widgets_during_media;
+                cfg.media_kept_widgets.clone_from(&def.media_kept_widgets);
+            }
             Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1323,7 +1417,9 @@ impl ResetField {
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
             Self::PassthroughHotkey => cfg.passthrough_hotkey = def.passthrough_hotkey,
             Self::Hidden => cfg.hidden = def.hidden,
-            Self::HideHotkey => cfg.hide_hotkey = def.hide_hotkey,
+            Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible.clear(),
+            Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand.clear(),
+            Self::GameModeProcesses => cfg.game_mode_processes = def.game_mode_processes,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled = def.widget_expand_enabled,
             Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
@@ -1398,9 +1494,30 @@ impl ResetField {
             Self::ClockWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Clock, def.clock_widget_enabled);
                 cfg.clock_expand_mode = def.clock_expand_mode;
+                if !cfg.clock_widget_enabled {
+                    crate::alarm_audio::stop_alarm_sound();
+                }
             }
             Self::ClockStyle => cfg.clock_style = def.clock_style,
-            Self::ClockAlarmSound => cfg.clock_alarm_sound = def.clock_alarm_sound,
+            Self::ClockAlarmSound => {
+                cfg.clock_alarm_sound = def.clock_alarm_sound;
+                if !cfg.clock_alarm_sound {
+                    crate::alarm_audio::stop_alarm_sound();
+                }
+            }
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone = def.clock_alarm_ringtone,
+            Self::ClockAlarmCustomAudio => {
+                cfg.clock_alarm_custom_path.clear();
+                if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+                    cfg.clock_alarm_ringtone = def.clock_alarm_ringtone;
+                }
+                crate::alarm_audio::stop_preview_sound();
+            }
+            Self::ClockAlarmVolume => cfg.clock_alarm_volume_percent = def.clock_alarm_volume_percent,
+            Self::ClockWorldCities => {
+                cfg.clock_world_cities = def.clock_world_cities;
+                cfg.clock_default_city = def.clock_default_city;
+            }
             Self::ClockPomoFocus => cfg.clock_pomo_focus_min = def.clock_pomo_focus_min,
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min = def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min = def.clock_pomo_long_break_min,
@@ -1427,7 +1544,6 @@ impl ResetField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyCapture {
     Passthrough,
-    Hide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1441,6 +1557,8 @@ pub enum WeatherInputField {
     CalendarDate,
     CalendarTime,
     CalendarEndTime,
+    GameModeProcesses,
+    ClockCityQuery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1455,7 +1573,6 @@ pub enum ControlId {
     SearchResult(usize),
     MaterialCard(GlassMaterial),
     ToggleStartAtSignIn,
-    ToggleHideInFullscreen,
     ToggleHideFromCapture,
     ToggleClipboardAutoPaste,
     ToggleAutoCheckUpdates,
@@ -1481,13 +1598,15 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
+    ToggleHideWidgetsDuringMedia,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
     BtnPassthroughHotkey,
     ToggleHidden,
-    BtnHideHotkey,
+    BtnHotkeyToggleVisible,
+    BtnHotkeyToggleExpand,
     ToggleWidgetExpand,
     ToggleResourceWidget,
     ToggleResourceCpu,
@@ -1508,6 +1627,13 @@ pub enum ControlId {
     TogglePrimaryZone,
     ToggleClockWidget,
     ToggleClockAlarmSound,
+    BtnClockAlarmPreview,
+    BtnClockAlarmPickFile,
+    BtnClockAlarmClearFile,
+    SliderClockAlarmVolume,
+    BtnClockCityRegion(crate::clock::WorldRegion),
+    BtnClockCityToggle(&'static str),
+    BtnClockCityDefault(&'static str),
     ToggleClockPomoAutoNext,
     ToggleAiQuotaWidget,
     ToggleFileRelayWidget,
@@ -1539,6 +1665,8 @@ pub enum ControlId {
     BtnOpenConfigDir,
     BtnOpenLogFile,
     BtnResetDefaults,
+    BtnExportConfig,
+    BtnImportConfig,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1641,16 +1769,21 @@ pub struct SettingsWindow {
     monitor_choices: Vec<(String, String)>,
     dxgi_factory: IDXGIFactory2,
     gpu_choices: Vec<(String, String)>,
+    running_window_choices: Vec<(String, String)>,
     font_choices: Vec<String>,
     dropdown_scroll: usize,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
+    last_lang_code: u8,
     acrylic_active: bool,
     last_activity_at: Instant,
     last_tele_ws_tenth: u32,
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
     focused_input: Option<WeatherInputField>,
+    recording_hotkey: Option<HotkeySlot>,
+    hotkey_conflict_visible: bool,
+    hotkey_conflict_expand: bool,
     input_caret: usize,
     input_anchor: usize,
     dragging_input: Option<(WeatherInputField, Rect)>,
@@ -1662,6 +1795,17 @@ pub struct SettingsWindow {
     city_search_pending: bool,
     city_search_status: String,
     city_search_slot: std::sync::Arc<std::sync::Mutex<Option<CitySearchResult>>>,
+    alarm_audio_pick_pending: bool,
+    alarm_audio_pick_status: String,
+    alarm_audio_pick_slot: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<Option<String>, String>>>>,
+    config_io_pending: bool,
+    config_io_status: String,
+    config_io_slot: std::sync::Arc<std::sync::Mutex<Option<(bool, std::result::Result<Option<String>, String>)>>>,
+    clock_city_query_buf: String,
+    clock_city_region: crate::clock::WorldRegion,
+    clock_city_scroll: usize,
+    clock_city_max_scroll: usize,
+    clock_city_list_rect: Rect,
     cal_title_buf: String,
     cal_date_buf: String,
     cal_time_buf: String,
@@ -1674,6 +1818,9 @@ pub struct SettingsWindow {
     cal_delete_confirm: Option<(u64, std::time::Instant)>,
     splash: Option<splash::SettingsSplash>,
 }
+
+#[inline]
+fn scroll_x_for_caret(cx: f32, inner_w: f32) -> f32 { (cx - (inner_w - 6.0)).max(0.0) }
 
 impl SettingsWindow {
     pub fn create(
@@ -1706,10 +1853,11 @@ impl SettingsWindow {
             let scr_w = GetSystemMetrics(SM_CXSCREEN);
             let scr_h = GetSystemMetrics(SM_CYSCREEN);
 
+            let win_title = HSTRING::from(crate::i18n::tr("Wacisland 设置").as_ref());
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 class_name,
-                w!("Wacisland 设置"),
+                &win_title,
                 WS_POPUP | WS_VISIBLE,
                 (scr_w - SETTINGS_W_DIP as i32) / 2,
                 (scr_h - SETTINGS_H_DIP as i32) / 2,
@@ -1812,17 +1960,22 @@ impl SettingsWindow {
                 monitor_choices: crate::display::monitor_dropdown_choices(),
                 dxgi_factory: gpu.dxgi_factory.clone(),
                 gpu_choices: Vec::new(),
+                running_window_choices: Vec::new(),
                 font_choices: Vec::new(),
                 font_gen: crate::gfx::ui_font_generation(),
                 dropdown_scroll: 0,
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
+                last_lang_code: crate::i18n::lang_code(),
                 acrylic_active,
                 last_activity_at: Instant::now(),
                 last_tele_ws_tenth: 0,
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
                 focused_input: None,
+                recording_hotkey: None,
+                hotkey_conflict_visible: false,
+                hotkey_conflict_expand: false,
                 input_caret: 0,
                 input_anchor: 0,
                 dragging_input: None,
@@ -1834,6 +1987,17 @@ impl SettingsWindow {
                 city_search_pending: false,
                 city_search_status: String::new(),
                 city_search_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                alarm_audio_pick_pending: false,
+                alarm_audio_pick_status: String::new(),
+                alarm_audio_pick_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                config_io_pending: false,
+                config_io_status: String::new(),
+                config_io_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                clock_city_query_buf: String::new(),
+                clock_city_region: crate::clock::WorldRegion::All,
+                clock_city_scroll: 0,
+                clock_city_max_scroll: 0,
+                clock_city_list_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
                 cal_title_buf: String::new(),
                 cal_date_buf: {
                     let (y, m, d, _) = crate::calendar::local_now();
@@ -1911,8 +2075,12 @@ impl SettingsWindow {
         self.monitor_choices = crate::display::monitor_dropdown_choices();
     }
 
+    pub fn invalidate_gpus(&mut self) {
+        self.gpu_choices.clear();
+    }
+
     fn refresh_gpus(&mut self) {
-        self.gpu_choices = crate::widgets::gpu_dropdown_choices(&self.dxgi_factory);
+        self.gpu_choices = crate::widgets::gpu_dropdown_choices(&mut self.dxgi_factory);
     }
 
     fn refresh_fonts(&mut self, cfg: &AppConfig) {
@@ -1943,6 +2111,20 @@ impl SettingsWindow {
         self.splash.is_some()
     }
 
+    fn close_dropdown(&mut self) {
+        self.open_dropdown = None;
+        if !self.running_window_choices.is_empty() {
+            self.running_window_choices = Vec::new();
+        }
+    }
+
+    fn clear_game_mode_ui_if_inactive(&mut self, cfg: &AppConfig) {
+        if cfg.fullscreen_behavior != FullscreenBehavior::GameMode {
+            if self.focused_input == Some(WeatherInputField::GameModeProcesses) { self.focused_input = None; }
+            if matches!(self.open_dropdown, Some((DropdownKind::GameProcessPicker, _))) { self.close_dropdown(); }
+        }
+    }
+
     pub fn is_idle_for_trim(&self) -> bool {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             return true;
@@ -1970,6 +2152,29 @@ impl SettingsWindow {
                 }
             }
         }
+        // 时钟设置页世界城市列表：光标位于城市列表内时优先滚轮浏览全部 191 城，到顶/底后自动穿透滚整页
+        if self.active_tab == SettingsTab::WidgetClock
+            && self.open_dropdown.is_none()
+            && self.clock_city_max_scroll > 0
+        {
+            let mut pt = POINT::default();
+            let mut rc = RECT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut rc).is_ok() } {
+                let scale = self.dpi / 96.0;
+                let (lx, ly) = ((pt.x - rc.left) as f32 / scale, (pt.y - rc.top) as f32 / scale);
+                if self.clock_city_list_rect.contains(lx, ly) {
+                    let ticks = (delta.unsigned_abs() as isize / 120).max(1) * 2;
+                    let step = if delta > 0 { -ticks } else { ticks };
+                    let next = (self.clock_city_scroll as isize + step)
+                        .clamp(0, self.clock_city_max_scroll as isize) as usize;
+                    if next != self.clock_city_scroll {
+                        self.clock_city_scroll = next;
+                        self.last_activity_at = Instant::now();
+                        return true;
+                    }
+                }
+            }
+        }
         if self.max_scroll_y <= 0.5 {
             return false;
         }
@@ -1977,7 +2182,7 @@ impl SettingsWindow {
         let next = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
         if (next - self.scroll_y).abs() > 0.1 {
             self.scroll_y = next;
-            self.open_dropdown = None;
+            self.close_dropdown();
             self.last_activity_at = Instant::now();
             true
         } else {
@@ -2005,7 +2210,7 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.city_search_pending {
+            if self.city_search_pending || self.alarm_audio_pick_pending || self.config_io_pending {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
             } else if self.active_tab == SettingsTab::About {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
@@ -2205,18 +2410,19 @@ impl SettingsWindow {
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
         let Some(hit) = self.hit_test(lx, ly) else {
-            self.open_dropdown = None;
+            self.close_dropdown();
             self.reset_confirm_pending = false;
             self.focused_input = None;
+            self.recording_hotkey = None;
             self.cal_delete_confirm = None;
             return SettingsAction::None;
         };
 
-        if !matches!(
-            hit,
-            ControlId::BtnPassthroughHotkey | ControlId::BtnHideHotkey
-        ) {
+        if !matches!(hit, ControlId::BtnPassthroughHotkey) {
             self.capturing_hotkey = None;
+        }
+        if !matches!(hit, ControlId::BtnHotkeyToggleVisible | ControlId::BtnHotkeyToggleExpand) {
+            self.recording_hotkey = None;
         }
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
             self.search_focused = false;
@@ -2230,7 +2436,7 @@ impl SettingsWindow {
                 | ControlId::DropdownOption(_, _)
                 | ControlId::SmtcSessionMove(_, _)
         ) {
-            self.open_dropdown = None;
+            self.close_dropdown();
         }
 
         if let ControlId::SmtcSessionMove(idx, delta) = hit {
@@ -2282,10 +2488,33 @@ impl SettingsWindow {
 
                     return SettingsAction::ConfigChanged;
                 }
-                self.open_dropdown = None;
+                self.close_dropdown();
                 return SettingsAction::None;
             }
-            self.open_dropdown = None;
+            if kind == DropdownKind::GameProcessPicker {
+                if let Some((exe, _)) = self.running_window_choices.get(idx) {
+                    if let Some(added) = crate::config::toggle_game_process_in_list(&mut cfg.game_mode_processes, exe) {
+                        logger::info("SETTINGS", &format!("Game mode process {} -> {exe}", if added { "added" } else { "removed" }));
+                        return SettingsAction::ConfigChanged;
+                    }
+                    return SettingsAction::None;
+                }
+                self.close_dropdown(); return SettingsAction::None;
+            }
+            if kind == DropdownKind::MediaKeptWidgets {
+                if let Some(&wk) = crate::widgets::WidgetKind::ALL.get(idx) {
+                    if let Some(pos) = cfg.media_kept_widgets.iter().position(|&w| w == wk) {
+                        cfg.media_kept_widgets.remove(pos);
+                    } else {
+                        cfg.media_kept_widgets.push(wk);
+                    }
+                    logger::info("SETTINGS", &format!("Media kept widgets -> {:?}", cfg.media_kept_widgets));
+                    return SettingsAction::ConfigChanged;
+                }
+                self.close_dropdown();
+                return SettingsAction::None;
+            }
+            self.close_dropdown();
             if kind == DropdownKind::CalendarRepeat {
                 if let Some(&rep) = ScheduleRepeat::ALL.get(idx) {
                     self.cal_repeat_draft = rep;
@@ -2296,35 +2525,24 @@ impl SettingsWindow {
                 self.apply_calendar_duration_preset(idx);
                 return SettingsAction::None;
             }
-            if kind == DropdownKind::TargetMonitor {
-                if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
-                    if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
-                        cfg.target_monitor_id = mon_id.clone();
+            if matches!(kind, DropdownKind::TargetMonitor | DropdownKind::ResourceGpu) {
+                let (choices, target_id, log_prefix, empty_tag) =
+                    if kind == DropdownKind::TargetMonitor {
+                        (&self.monitor_choices, &mut cfg.target_monitor_id, "Target monitor", "primary")
+                    } else {
+                        (&self.gpu_choices, &mut cfg.resource_gpu_id, "Resource GPU", "auto")
+                    };
+                if let Some((choice_id, label)) = choices.get(idx) {
+                    if !target_id.eq_ignore_ascii_case(choice_id) {
+                        *target_id = choice_id.clone();
 
                         logger::info(
                             "SETTINGS",
                             &format!(
-                                "Target monitor -> {} ({})",
+                                "{} -> {} ({})",
+                                log_prefix,
                                 label,
-                                if mon_id.is_empty() { "primary" } else { mon_id }
-                            ),
-                        );
-                        return SettingsAction::ConfigChanged;
-                    }
-                }
-                return SettingsAction::None;
-            }
-            if kind == DropdownKind::ResourceGpu {
-                if let Some((gpu_id, label)) = self.gpu_choices.get(idx) {
-                    if !cfg.resource_gpu_id.eq_ignore_ascii_case(gpu_id) {
-                        cfg.resource_gpu_id = gpu_id.clone();
-
-                        logger::info(
-                            "SETTINGS",
-                            &format!(
-                                "Resource GPU -> {} ({})",
-                                label,
-                                if gpu_id.is_empty() { "auto" } else { gpu_id }
+                                if choice_id.is_empty() { empty_tag } else { choice_id }
                             ),
                         );
                         return SettingsAction::ConfigChanged;
@@ -2343,7 +2561,14 @@ impl SettingsWindow {
                 }
                 return SettingsAction::None;
             }
-            if kind.apply_index(idx, cfg) {
+            let changed = kind.apply_index(idx, cfg);
+            if kind == DropdownKind::ClockAlarmRingtone {
+                self.try_preview_alarm_sound(cfg);
+            }
+            if changed {
+                if kind == DropdownKind::FullscreenBehavior {
+                    self.clear_game_mode_ui_if_inactive(cfg);
+                }
 
                 logger::info(
                     "SETTINGS",
@@ -2355,12 +2580,15 @@ impl SettingsWindow {
         }
         if let ControlId::Dropdown(kind) = hit {
             if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
-                self.open_dropdown = None;
+                self.close_dropdown();
             } else if let Some(anchor) = self.slider_rect(hit) {
+                self.close_dropdown();
                 if kind == DropdownKind::TargetMonitor {
                     self.refresh_monitors();
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
+                } else if kind == DropdownKind::GameProcessPicker {
+                    self.running_window_choices = crate::desktop::enumerate_running_window_processes(&cfg.game_mode_processes);
                 } else if kind == DropdownKind::UiFont {
                     if self.font_choices.is_empty() { self.refresh_fonts(cfg); }
                     let selected = if cfg.ui_font_family.is_empty() {
@@ -2380,7 +2608,7 @@ impl SettingsWindow {
             return SettingsAction::None;
         }
         if self.open_dropdown.is_some() {
-            self.open_dropdown = None;
+            self.close_dropdown();
             return SettingsAction::None;
         }
 
@@ -2408,7 +2636,11 @@ impl SettingsWindow {
                 self.search_highlight = Some((index, Instant::now(), None));
                 self.search_text.clear();
                 self.search_focused = false;
+                self.focused_input = None;
+                self.dragging_input = None;
+                self.clock_city_scroll = 0;
                 self.scroll_y = 0.0;
+                crate::alarm_audio::stop_preview_sound();
                 self.sync_telemetry_timer();
                 SettingsAction::None
             }
@@ -2450,7 +2682,11 @@ impl SettingsWindow {
                 self.search_highlight = None;
                 self.search_text.clear();
                 self.search_focused = false;
-                self.open_dropdown = None;
+                self.focused_input = None;
+                self.dragging_input = None;
+                self.clock_city_scroll = 0;
+                self.close_dropdown();
+                crate::alarm_audio::stop_preview_sound();
                 self.active_tab = tab;
                 self.scroll_y = 0.0;
                 self.max_scroll_y = 0.0;
@@ -2481,11 +2717,6 @@ impl SettingsWindow {
                     self.general_error = None;
                 }
                 SettingsAction::None
-            }
-            ControlId::ToggleHideInFullscreen => {
-                cfg.hide_in_fullscreen = !cfg.hide_in_fullscreen;
-
-                SettingsAction::ConfigChanged
             }
             ControlId::ToggleHideFromCapture | ControlId::ResetParam(ResetField::HideFromCapture) => {
                 let enabled = hit == ControlId::ToggleHideFromCapture && !cfg.hide_from_capture;
@@ -2542,7 +2773,8 @@ impl SettingsWindow {
             | ControlId::SliderTopOffset
             | ControlId::SliderExpandedWidth
             | ControlId::SliderStiffness
-            | ControlId::SliderBounce => {
+            | ControlId::SliderBounce
+            | ControlId::SliderClockAlarmVolume => {
                 self.dragging_slider = Some(hit);
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2604,7 +2836,15 @@ impl SettingsWindow {
             }
             ControlId::ResetParam(field) => {
                 if field.reset(cfg) {
-
+                    if field == ResetField::HideInFullscreen {
+                        self.clear_game_mode_ui_if_inactive(cfg);
+                    } else if field == ResetField::ClockAlarmCustomAudio {
+                        self.alarm_audio_pick_status.clear();
+                    } else if field == ResetField::ClockWidgetEnabled && !cfg.clock_widget_enabled {
+                        self.focused_input = None;
+                        self.dragging_input = None;
+                        self.clock_city_scroll = 0;
+                    }
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
                 }
@@ -2628,6 +2868,19 @@ impl SettingsWindow {
             ControlId::ToggleVisualizer => {
                 cfg.show_visualizer = !cfg.show_visualizer;
 
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleHideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media = !cfg.hide_widgets_during_media;
+                if !cfg.hide_widgets_during_media
+                    && matches!(self.open_dropdown, Some((DropdownKind::MediaKeptWidgets, _)))
+                {
+                    self.close_dropdown();
+                }
+                logger::info(
+                    "SETTINGS",
+                    &format!("Hide widgets during media -> {}", cfg.hide_widgets_during_media),
+                );
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLyricsEnabled => {
@@ -2687,10 +2940,24 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Hidden -> {}", cfg.hidden));
                 SettingsAction::ConfigChanged
             }
-            ControlId::BtnHideHotkey => {
-                self.capturing_hotkey = Some(HotkeyCapture::Hide);
-                self.search_focused = false;
+            ControlId::BtnHotkeyToggleVisible => {
                 self.focused_input = None;
+                self.search_focused = false;
+                self.recording_hotkey = if self.recording_hotkey == Some(HotkeySlot::ToggleVisible) {
+                    None
+                } else {
+                    Some(HotkeySlot::ToggleVisible)
+                };
+                SettingsAction::None
+            }
+            ControlId::BtnHotkeyToggleExpand => {
+                self.focused_input = None;
+                self.search_focused = false;
+                self.recording_hotkey = if self.recording_hotkey == Some(HotkeySlot::ToggleExpand) {
+                    None
+                } else {
+                    Some(HotkeySlot::ToggleExpand)
+                };
                 SettingsAction::None
             }
             ControlId::ToggleWidgetExpand => {
@@ -2706,7 +2973,7 @@ impl SettingsWindow {
                 let next = !cfg.resource_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Resource, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2740,7 +3007,7 @@ impl SettingsWindow {
                 let next = !cfg.network_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Network, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2777,7 +3044,7 @@ impl SettingsWindow {
                 let next = !cfg.weather_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Weather, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.focused_input = None;
                     self.dragging_input = None;
                     self.scroll_y = 0.0;
@@ -2790,7 +3057,7 @@ impl SettingsWindow {
                 let next = !cfg.clipboard_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Clipboard, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2808,7 +3075,7 @@ impl SettingsWindow {
                 let next = !cfg.battery_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Battery, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("Battery widget -> {}", next));
@@ -2825,7 +3092,7 @@ impl SettingsWindow {
                 let next = !cfg.calendar_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Calendar, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.focused_input = None;
                     self.dragging_input = None;
                     self.cal_composer_open = false;
@@ -2844,14 +3111,72 @@ impl SettingsWindow {
                 let next = !cfg.clock_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Clock, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
+                    self.focused_input = None;
+                    self.dragging_input = None;
+                    self.clock_city_scroll = 0;
                     self.scroll_y = 0.0;
+                    crate::alarm_audio::stop_alarm_sound();
                 }
                 logger::info("SETTINGS", &format!("Clock widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleClockAlarmSound => {
                 cfg.clock_alarm_sound = !cfg.clock_alarm_sound;
+                if !cfg.clock_alarm_sound { crate::alarm_audio::stop_alarm_sound(); }
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockAlarmPreview => {
+                self.try_preview_alarm_sound(cfg);
+                SettingsAction::None
+            }
+            ControlId::BtnClockAlarmPickFile => {
+                if !self.alarm_audio_pick_pending {
+                    self.alarm_audio_pick_pending = true;
+                    self.alarm_audio_pick_status = "请在系统弹窗中选择音频文件…".to_string();
+                    self.sync_telemetry_timer();
+                    let (slot, en) = (std::sync::Arc::clone(&self.alarm_audio_pick_slot), crate::i18n::is_english());
+                    if std::thread::Builder::new().name("wacisland-pick-audio".into()).stack_size(128 * 1024).spawn(move || {
+                        let res = crate::alarm_audio::pick_local_audio_file_blocking(en);
+                        if let Ok(mut g) = slot.lock() { *g = Some(res); }
+                    }).is_err() {
+                        self.alarm_audio_pick_pending = false;
+                        self.alarm_audio_pick_status = crate::i18n::pick("无法启动文件选择窗口", "Cannot open file picker").to_string();
+                        self.sync_telemetry_timer();
+                    }
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnClockAlarmClearFile => {
+                cfg.clock_alarm_custom_path.clear();
+                self.alarm_audio_pick_status.clear();
+                if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+                    cfg.clock_alarm_ringtone = crate::clock::AlarmRingtone::Morning;
+                }
+                crate::alarm_audio::stop_preview_sound();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockCityRegion(reg) => {
+                self.clock_city_region = reg;
+                self.clock_city_scroll = 0;
+                SettingsAction::None
+            }
+            ControlId::BtnClockCityToggle(cid) => {
+                if let Some(pos) = cfg.clock_world_cities.iter().position(|c| c == cid) {
+                    cfg.clock_world_cities.remove(pos);
+                    if cfg.clock_default_city == cid { cfg.clock_default_city.clear(); }
+                } else {
+                    cfg.clock_world_cities.push(cid.to_string());
+                }
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockCityDefault(cid) => {
+                if cfg.clock_default_city == cid {
+                    cfg.clock_default_city.clear();
+                } else {
+                    if !cfg.clock_world_cities.iter().any(|c| c == cid) { cfg.clock_world_cities.push(cid.to_string()); }
+                    cfg.clock_default_city = cid.to_string();
+                }
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleClockPomoAutoNext => {
@@ -2862,7 +3187,7 @@ impl SettingsWindow {
                 let next = !cfg.ai_quota_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::AiQuota, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("AI Quota widget -> {}", next));
@@ -2872,7 +3197,7 @@ impl SettingsWindow {
                 let next = !cfg.file_relay_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::FileRelay, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("File Relay widget -> {}", next));
@@ -3010,7 +3335,11 @@ impl SettingsWindow {
                     cfg.weather_city_id = cand.location_id;
                     self.city_query_buf = cand.name.clone();
                     self.city_candidates.clear();
-                    self.city_search_status = format!("已锁定城市：{} · {}", cand.name, cand.subtitle);
+                    self.city_search_status = if crate::i18n::is_english() {
+                        format!("City set: {} · {}", cand.name, cand.subtitle)
+                    } else {
+                        format!("已锁定城市：{} · {}", cand.name, cand.subtitle)
+                    };
                     self.focused_input = None;
 
                     return SettingsAction::ConfigChanged;
@@ -3067,6 +3396,33 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::BtnExportConfig | ControlId::BtnImportConfig => {
+                if !self.config_io_pending {
+                    let is_export = hit == ControlId::BtnExportConfig;
+                    self.config_io_pending = true;
+                    self.config_io_status.clear();
+                    self.sync_telemetry_timer();
+                    let (slot, en) = (
+                        std::sync::Arc::clone(&self.config_io_slot),
+                        crate::i18n::is_english(),
+                    );
+                    if std::thread::Builder::new()
+                        .name("wacisland-pick-config".into())
+                        .stack_size(128 * 1024)
+                        .spawn(move || {
+                            let res = crate::alarm_audio::pick_config_file_blocking(is_export, en);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some((is_export, res));
+                            }
+                        })
+                        .is_err()
+                    {
+                        self.config_io_pending = false;
+                        self.sync_telemetry_timer();
+                    }
+                }
+                SettingsAction::None
+            }
             ControlId::BtnOpenLogFile => {
                 let path = logger::log_path();
                 if path.exists() {
@@ -3107,6 +3463,10 @@ impl SettingsWindow {
                     }
                 }
                 self.general_error = None;
+                crate::alarm_audio::stop_alarm_sound();
+                crate::alarm_audio::cancel_audio_picker();
+                self.alarm_audio_pick_status.clear();
+                self.clock_city_scroll = 0;
                 *cfg = AppConfig::default();
 
                 logger::info("SETTINGS", "Reset all settings to defaults (double-confirmed)");
@@ -3146,12 +3506,11 @@ impl SettingsWindow {
             }
             return true;
         }
-        if self.dragging_slider.take().is_some() {
+        if let Some(sid) = self.dragging_slider.take() {
             self.last_activity_at = Instant::now();
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            unsafe { let _ = ReleaseCapture(); }
             cfg.save();
+            if sid == ControlId::SliderClockAlarmVolume { self.try_preview_alarm_sound(cfg); }
             return true;
         }
         false
@@ -3262,8 +3621,8 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetLyrics => "歌词与待机", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站" };
-            draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetLyrics => "歌词与待机", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站" };
+            draw_text_s(&self.dc, &format!("{} · {}", crate::i18n::tr(page), crate::i18n::tr(desc)), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
         unsafe { self.dc.PopAxisAlignedClip(); }
@@ -3406,6 +3765,11 @@ impl SettingsWindow {
         current_fps: f32,
     ) {
         self.refresh_text_formats(gpu);
+        let lc = crate::i18n::lang_code();
+        if self.last_lang_code != lc {
+            self.last_lang_code = lc;
+            unsafe { let _ = SetWindowTextW(self.hwnd, &HSTRING::from(crate::i18n::tr("Wacisland 设置").as_ref())); }
+        }
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
             return;
@@ -3513,9 +3877,23 @@ impl SettingsWindow {
             let brand_cy = rail.y + 30.0;
             self.svg.draw(&self.dc, IconKind::Brand, rail.x + 22.0, brand_cy, 22.0, theme.accent_hex, 1.0);
             draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 38.0, y: brand_cy - 10.0, w: 76.0, h: 20.0 }, theme.text_primary);
-            let ver_r = Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 };
+            static VER_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let ver_text = VER_TEXT.get_or_init(|| match env!("CARGO_PKG_VERSION").split_once('-') {
+                Some((core, pre)) => pre
+                    .strip_prefix("beta.")
+                    .map(|n| format!("{core}b{n}"))
+                    .or_else(|| pre.strip_prefix("alpha.").map(|n| format!("{core}a{n}")))
+                    .or_else(|| pre.strip_prefix("rc.").map(|n| format!("{core}rc{n}")))
+                    .unwrap_or_else(|| format!("{core}-{pre}")),
+                None => env!("CARGO_PKG_VERSION").to_owned(),
+            });
+            let ver_r = if ver_text.len() > 5 {
+                Rect { x: rail.x + 114.0, y: brand_cy - 9.0, w: 48.0, h: 18.0 }
+            } else {
+                Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 }
+            };
             fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
-            draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
+            draw_text_s(&self.dc, ver_text, &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
             self.draw_section_header("Wacisland", WACISLAND_HEADER_Y, theme);
 
@@ -3695,35 +4073,32 @@ impl SettingsWindow {
                 } else {
                     Vec::new()
                 };
-                let dynamic_labels: Vec<String> = if kind == DropdownKind::SmtcSession {
-                    if self.smtc_session_choices.is_empty() {
-                        vec!["暂无活跃会话".to_string()]
-                    } else {
-                        display_order
-                            .iter()
-                            .map(|&i| self.smtc_session_choices[i].1.clone())
-                            .collect()
+                let dynamic_refs: Vec<&str> = match kind {
+                    DropdownKind::SmtcSession => {
+                        if self.smtc_session_choices.is_empty() {
+                            vec!["暂无活跃会话"]
+                        } else {
+                            display_order
+                                .iter()
+                                .map(|&i| self.smtc_session_choices[i].1.as_str())
+                                .collect()
+                        }
                     }
-                } else if kind == DropdownKind::TargetMonitor {
-                    if self.monitor_choices.is_empty() {
-                        vec!["跟随主显示器".to_string()]
-                    } else {
-                        self.monitor_choices
-                            .iter()
-                            .map(|(_, label)| label.clone())
-                            .collect()
+                    DropdownKind::TargetMonitor
+                    | DropdownKind::ResourceGpu
+                    | DropdownKind::GameProcessPicker => {
+                        let (choices, fallback) = match kind {
+                            DropdownKind::TargetMonitor => (&self.monitor_choices, "跟随主显示器"),
+                            DropdownKind::ResourceGpu => (&self.gpu_choices, crate::widgets::GPU_AUTO_LABEL),
+                            _ => (&self.running_window_choices, "暂无可用窗口"),
+                        };
+                        if choices.is_empty() {
+                            vec![fallback]
+                        } else {
+                            choices.iter().map(|(_, label)| label.as_str()).collect()
+                        }
                     }
-                } else if kind == DropdownKind::ResourceGpu {
-                    if self.gpu_choices.is_empty() {
-                        vec![crate::widgets::GPU_AUTO_LABEL.to_string()]
-                    } else {
-                        self.gpu_choices
-                            .iter()
-                            .map(|(_, label)| label.clone())
-                            .collect()
-                    }
-                } else {
-                    Vec::new()
+                    _ => Vec::new(),
                 };
                 let font_scroll = self.dropdown_scroll.min(self.font_choices.len().saturating_sub(12));
                 let mut font_refs = [""; 12];
@@ -3731,20 +4106,21 @@ impl SettingsWindow {
                 for (slot, name) in font_refs.iter_mut().zip(self.font_choices.iter().skip(font_scroll)) {
                     *slot = name;
                 }
-                let label_refs: Vec<&str> = dynamic_labels.iter().map(String::as_str).collect();
                 let options: &[&str] = if kind == DropdownKind::UiFont {
                     &font_refs[..font_count]
-                } else if kind == DropdownKind::SmtcSession
-                    || kind == DropdownKind::TargetMonitor
-                    || kind == DropdownKind::ResourceGpu
-                    || kind == DropdownKind::UiFont
-                {
-                    &label_refs
+                } else if matches!(
+                    kind,
+                    DropdownKind::SmtcSession
+                        | DropdownKind::TargetMonitor
+                        | DropdownKind::ResourceGpu
+                        | DropdownKind::GameProcessPicker
+                ) {
+                    &dynamic_refs
                 } else if kind == DropdownKind::LyricTransition {
                     if cfg.dual_line_lyrics {
-                        &kind.options()[5..6]
+                        &kind.options()[6..7]
                     } else {
-                        &kind.options()[..5]
+                        &kind.options()[..6]
                     }
                 } else {
                     kind.options()
@@ -3761,10 +4137,24 @@ impl SettingsWindow {
                         })
                         .map(|(row, _)| row)
                         .collect()
+                } else if kind == DropdownKind::GameProcessPicker {
+                    self.running_window_choices.iter().enumerate().filter(|(_, (exe, _))| crate::config::matches_game_process_list(&cfg.game_mode_processes, exe)).map(|(r, _)| r).collect()
+                } else if kind == DropdownKind::MediaKeptWidgets {
+                    crate::widgets::WidgetKind::ALL
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, wk)| cfg.media_kept_widgets.contains(wk))
+                        .map(|(r, _)| r)
+                        .collect()
                 } else {
                     Vec::new()
                 };
-                let selected_idx = if kind == DropdownKind::SmtcSession {
+                let selected_idx = if matches!(
+                    kind,
+                    DropdownKind::SmtcSession
+                        | DropdownKind::GameProcessPicker
+                        | DropdownKind::MediaKeptWidgets
+                ) {
                     multi_selected.first().copied().unwrap_or(usize::MAX)
                 } else if kind == DropdownKind::CalendarRepeat {
                     ScheduleRepeat::ALL
@@ -3773,28 +4163,13 @@ impl SettingsWindow {
                         .unwrap_or(0)
                 } else if kind == DropdownKind::CalendarDuration {
                     self.cal_duration_index()
-                } else if kind == DropdownKind::TargetMonitor {
-                    if cfg.target_monitor_id.is_empty() {
-                        0
+                } else if matches!(kind, DropdownKind::TargetMonitor | DropdownKind::ResourceGpu) {
+                    let (choices, selected_id) = if kind == DropdownKind::TargetMonitor {
+                        (&self.monitor_choices, cfg.target_monitor_id.as_str())
                     } else {
-                        self.monitor_choices
-                            .iter()
-                            .position(|(id, _)| {
-                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id)
-                            })
-                            .unwrap_or(usize::MAX)
-                    }
-                } else if kind == DropdownKind::ResourceGpu {
-                    if cfg.resource_gpu_id.is_empty() {
-                        0
-                    } else {
-                        self.gpu_choices
-                            .iter()
-                            .position(|(id, _)| {
-                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id)
-                            })
-                            .unwrap_or(usize::MAX)
-                    }
+                        (&self.gpu_choices, cfg.resource_gpu_id.as_str())
+                    };
+                    dynamic_choice_selected_index(choices, selected_id)
                 } else if kind == DropdownKind::UiFont {
                     if cfg.ui_font_family.is_empty() {
                         0
@@ -3814,7 +4189,7 @@ impl SettingsWindow {
                 } else {
                     28.0
                 };
-                let visible_count = if kind == DropdownKind::UiFont {
+                let visible_count = if kind == DropdownKind::UiFont || kind == DropdownKind::GameProcessPicker {
                     options.len().min(12)
                 } else {
                     options.len()
@@ -3838,6 +4213,8 @@ impl SettingsWindow {
                 };
                 let popup_w = if kind == DropdownKind::SmtcSession {
                     anchor.w.max(216.0)
+                } else if kind == DropdownKind::GameProcessPicker {
+                    anchor.w.max(280.0)
                 } else {
                     anchor.w
                 };
@@ -3997,7 +4374,8 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         let row_h = 46.0;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 6.0 };
+        let is_game_mode = cfg.fullscreen_behavior == FullscreenBehavior::GameMode;
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * if is_game_mode { 7.0 } else { 6.0 } };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -4011,10 +4389,6 @@ impl SettingsWindow {
                 ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
             (
-                IconKind::Fullscreen, "全屏时隐藏", "全屏看视频或玩游戏时自动隐藏，退出后恢复",
-                ControlId::ToggleHideInFullscreen, ResetField::HideInFullscreen, cfg.hide_in_fullscreen,
-            ),
-            (
                 IconKind::CaptureOff, "截图时隐藏",
                 if crate::desktop::supports_capture_exclusion() {
                     "截图或录屏时自动隐藏，不影响桌面上正常点击"
@@ -4023,14 +4397,25 @@ impl SettingsWindow {
                 },
                 ControlId::ToggleHideFromCapture, ResetField::HideFromCapture, cfg.hide_from_capture,
             ),
-            (
-                IconKind::Log, "剪贴板点击自动粘贴",
-                "点击剪贴板记录后自动粘贴到当前输入框",
-                ControlId::ToggleClipboardAutoPaste, ResetField::ClipboardAutoPaste, cfg.clipboard_auto_paste,
-            ),
         ];
+        let mut cur_row = 0.0f32;
         for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
-            let row = Rect { y: card.y + row_h * i as f32, h: row_h, ..card };
+            if i == 2 {
+                let fs_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
+                self.draw_dropdown_row(fs_row, IconKind::Fullscreen, "全屏时隐藏", "不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏", DropdownKind::FullscreenBehavior, DropdownKind::FullscreenBehavior.options()[DropdownKind::FullscreenBehavior.selected_index(cfg)], Some(ResetField::HideInFullscreen), None, cfg, theme);
+                cur_row += 1.0;
+                if is_game_mode {
+                    let proc_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
+                    let (pick_w, input_w) = (self.dropdown_width(DropdownKind::GameProcessPicker, 110.0), 186.0f32);
+                    draw_setting_row_header(&self.dc, &mut self.svg, proc_row, IconKind::Session, "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加", theme, &self.fmt_row_title, &self.fmt_row_sub, pick_w + input_w + 56.0);
+                    let dd_pick = Rect { x: proc_row.x + proc_row.w - 38.0 - pick_w, y: proc_row.y + (row_h - 26.0) * 0.5, w: pick_w, h: 26.0 };
+                    self.draw_editable_input_box(Rect { x: dd_pick.x - 8.0 - input_w, w: input_w, ..dd_pick }, WeatherInputField::GameModeProcesses, &cfg.game_mode_processes, "如 GenshinImpact.exe, hd-player.exe", false, 0.0, theme, theme.pill_bg);
+                    self.draw_inline_dropdown(dd_pick, DropdownKind::GameProcessPicker, "选择窗口", None, theme);
+                    self.push_reset_btn(proc_row, ResetField::GameModeProcesses, cfg, theme);
+                    cur_row += 1.0;
+                }
+            }
+            let row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, row, icon, title, description,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -4039,9 +4424,25 @@ impl SettingsWindow {
             self.zones.push(HitZone { id: control, rect: toggle });
             draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(control), theme);
             self.push_reset_btn(row, reset, cfg, theme);
+            cur_row += 1.0;
         }
 
-        let font_row = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        let lang_row = Rect { x: card.x, y: card.y + row_h * cur_row, w: card.w, h: row_h };
+        self.draw_dropdown_row(
+            lang_row,
+            IconKind::Globe,
+            "界面语言",
+            "自定义灵动岛与设置窗口的显示语言",
+            DropdownKind::Language,
+            DropdownKind::Language.options()[DropdownKind::Language.selected_index(cfg)],
+            Some(ResetField::Language),
+            None,
+            cfg,
+            theme,
+        );
+        cur_row += 1.0;
+
+        let font_row = Rect { x: card.x, y: card.y + row_h * cur_row, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
             "界面字体", "自定义灵动岛与设置窗口的显示字体",
@@ -4252,7 +4653,7 @@ impl SettingsWindow {
         let is_solid = cfg.material == GlassMaterial::Solid;
         let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
         if !(is_acrylic || is_solid) && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
-            self.open_dropdown = None;
+            self.close_dropdown();
         }
         let material_rows = match cfg.material {
             GlassMaterial::Acrylic => 3.0,
@@ -4542,7 +4943,7 @@ impl SettingsWindow {
         let row_h = 44.0;
         let show_datetime_row =
             cfg.auto_hide_action.keeps_idle() && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
-        let media_rows = 4.0
+        let media_rows = 5.0
             + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
             + (if cfg.auto_hide_action.keeps_idle() { 1.0 } else { 0.0 })
             + (if show_datetime_row { 1.0 } else { 0.0 });
@@ -4800,7 +5201,11 @@ impl SettingsWindow {
             } else {
                 first_label
                     .map(|label| format!("{} +{}", label, selected_count - 1))
-                    .unwrap_or_else(|| format!("已选 {} 个会话", selected_count))
+                    .unwrap_or_else(|| if crate::i18n::is_english() {
+                        format!("{} sessions selected", selected_count)
+                    } else {
+                        format!("已选 {} 个会话", selected_count)
+                    })
             };
             self.draw_dropdown_row(
                 rm, IconKind::Source, "手动选择媒体会话", "只跟随勾选的播放器，有多个时优先正在播放的",
@@ -4834,6 +5239,54 @@ impl SettingsWindow {
         push_zone_clipped(&mut self.zones, ControlId::ToggleVisualizer, t2);
         draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
         self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
+        idx += 1.0;
+
+        let r2b = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        let t2b = Rect { x: r2b.x + r2b.w - 78.0, y: r2b.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        let kept_label: std::borrow::Cow<'static, str> = if cfg.media_kept_widgets.is_empty() {
+            std::borrow::Cow::Borrowed("全部隐藏")
+        } else if cfg.media_kept_widgets.len() == 1 {
+            let name = crate::i18n::tr(cfg.media_kept_widgets[0].label_zh());
+            if crate::i18n::is_english() {
+                std::borrow::Cow::Owned(format!("Keep {}", name))
+            } else {
+                std::borrow::Cow::Owned(format!("保留 {}", name))
+            }
+        } else if crate::i18n::is_english() {
+            std::borrow::Cow::Owned(format!("Keep {}", cfg.media_kept_widgets.len()))
+        } else {
+            std::borrow::Cow::Owned(format!("保留 {} 项", cfg.media_kept_widgets.len()))
+        };
+        let dd_kept_w = if cfg.hide_widgets_during_media {
+            self.dropdown_width(DropdownKind::MediaKeptWidgets, 140.0)
+        } else {
+            0.0
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r2b, IconKind::Eye,
+            "媒体播放时隐藏小组件",
+            "播放媒体时自动收起灵动岛小组件，可勾选保留项",
+            theme, &self.fmt_row_title, &self.fmt_row_sub,
+            if cfg.hide_widgets_during_media { dd_kept_w + 96.0 } else { 88.0 },
+        );
+        if cfg.hide_widgets_during_media {
+            let dd_kept = Rect {
+                x: t2b.x - 8.0 - dd_kept_w,
+                y: r2b.y + (row_h - 24.0) * 0.5,
+                w: dd_kept_w,
+                h: 24.0,
+            };
+            self.draw_inline_dropdown(
+                dd_kept,
+                DropdownKind::MediaKeptWidgets,
+                &kept_label,
+                Some((view_top, SETTINGS_H_DIP)),
+                theme,
+            );
+        }
+        push_zone_clipped(&mut self.zones, ControlId::ToggleHideWidgetsDuringMedia, t2b);
+        draw_toggle(&self.dc, t2b, cfg.hide_widgets_during_media, self.hovered == Some(ControlId::ToggleHideWidgetsDuringMedia), theme);
+        self.push_reset_btn_clipped(r2b, ResetField::HideWidgetsDuringMedia, cfg, theme, view_top);
         idx += 1.0;
 
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -4898,13 +5351,15 @@ impl SettingsWindow {
         let side = cfg.island_position.is_side();
         let width_row = if side { 1.0 } else { 2.0 };
         let card_mon_h = row_h;
-        let card1_h = row_h * 7.0;
+        let card1_h = row_h * 6.0;
         let card2_h = row_h * (width_row + 3.0);
+        let card3_h = row_h * 2.0;
 
         let view_top = 52.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let content_total_h = 4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 12.0;
+        let content_total_h =
+            4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 10.0 + card3_h + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -4943,16 +5398,12 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card_mon, theme);
         let r_mon = Rect { x: card_mon.x, y: card_mon.y, w: card_mon.w, h: row_h };
-        let mon_match = if cfg.target_monitor_id.is_empty() {
-            Some("跟随主显示器")
-        } else {
-            self.monitor_choices
-                .iter()
-                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id))
-                .map(|(_, label)| label.as_str())
-        };
-        let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
-        let mon_label = mon_match.unwrap_or("原屏已断开，已切回主屏").to_string();
+        let (mon_label, mon_disconnected) = resolve_dynamic_choice_label(
+            &self.monitor_choices,
+            &cfg.target_monitor_id,
+            "跟随主显示器",
+            "原屏已断开，已切回主屏",
+        );
         let mon_sub = if mon_disconnected {
             "原选屏幕已断开，已暂切回主屏，重连后自动恢复"
         } else {
@@ -5050,39 +5501,7 @@ impl SettingsWindow {
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
-        let r_hide_hk = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
-        let hide_hotkey_label = if self.capturing_hotkey == Some(HotkeyCapture::Hide) {
-            "请按下按键…".to_string()
-        } else if cfg.hide_hotkey == 0 {
-            "点击设置".to_string()
-        } else {
-            crate::config::format_hotkey(cfg.hide_hotkey)
-        };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r_hide_hk, IconKind::Keyboard,
-            "隐藏快捷键",
-            "录制组合键后，按下即可暂时隐藏或恢复灵动岛",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 170.0,
-        );
-        let hide_hk_btn = Rect {
-            x: r_hide_hk.x + r_hide_hk.w - 172.0,
-            y: r_hide_hk.y + (row_h - 28.0) * 0.5,
-            w: 132.0,
-            h: 28.0,
-        };
-        push_zone_clipped(&mut self.zones, ControlId::BtnHideHotkey, hide_hk_btn);
-        draw_action_button(
-            &self.dc, &mut self.svg, hide_hk_btn, IconKind::Keyboard,
-            &hide_hotkey_label,
-            self.capturing_hotkey == Some(HotkeyCapture::Hide),
-            self.hovered == Some(ControlId::BtnHideHotkey),
-            theme, &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(r_hide_hk, ResetField::HideHotkey, cfg, theme, view_top);
-
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
-
-        let r_we = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
+        let r_we = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
@@ -5105,9 +5524,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 5.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
 
-        let r1 = Rect { x: card1.x, y: card1.y + row_h * 5.0, w: card1.w, h: row_h };
+        let r1 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
         let ew = self.dropdown_width(DropdownKind::ExpandTrigger, 180.0);
         let edw = self.dropdown_width(DropdownKind::ExpandDelay, 120.0);
         draw_setting_row_header(
@@ -5121,9 +5540,9 @@ impl SettingsWindow {
         self.draw_inline_dropdown(dd_exp, DropdownKind::ExpandTrigger, DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 6.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 5.0, card1.w - 24.0, theme);
 
-        let r2 = Rect { x: card1.x, y: card1.y + row_h * 6.0, w: card1.w, h: row_h };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h * 5.0, w: card1.w, h: row_h };
         let cw2 = self.dropdown_width(DropdownKind::CollapseTrigger, 180.0);
         let cdw = self.dropdown_width(DropdownKind::CollapseDelay, 120.0);
         draw_setting_row_header(
@@ -5281,6 +5700,97 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(g5, ResetField::SpringBounce, cfg, theme, view_top);
 
+        let card3 = Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: card3_h };
+        draw_card(&self.dc, card3, theme);
+
+        let hotkey_rows = [
+            (
+                HotkeySlot::ToggleVisible,
+                ControlId::BtnHotkeyToggleVisible,
+                ResetField::HotkeyToggleVisible,
+                IconKind::Eye,
+                "显示 / 隐藏灵动岛",
+                "全局快捷键一键隐藏或恢复显示灵动岛",
+                cfg.hotkey_toggle_visible.as_str(),
+                self.hotkey_conflict_visible,
+            ),
+            (
+                HotkeySlot::ToggleExpand,
+                ControlId::BtnHotkeyToggleExpand,
+                ResetField::HotkeyToggleExpand,
+                IconKind::Expand,
+                "展开 / 收起灵动岛",
+                "全局快捷键一键呼出展开卡片或收起胶囊",
+                cfg.hotkey_toggle_expand.as_str(),
+                self.hotkey_conflict_expand,
+            ),
+        ];
+        for (i, (slot, ctrl_id, reset_f, icon, title, sub, raw_hk, conflict)) in
+            hotkey_rows.into_iter().enumerate()
+        {
+            let hr = Rect {
+                x: card3.x,
+                y: card3.y + row_h * i as f32,
+                w: card3.w,
+                h: row_h,
+            };
+            let btn_w = 152.0f32;
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, hr, icon, title, sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, btn_w + 48.0,
+            );
+            let btn = Rect {
+                x: hr.x + hr.w - 38.0 - btn_w,
+                y: hr.y + (row_h - 26.0) * 0.5,
+                w: btn_w,
+                h: 26.0,
+            };
+            push_zone_clipped(&mut self.zones, ctrl_id, btn);
+            let recording = self.recording_hotkey == Some(slot);
+            let hovered = self.hovered == Some(ctrl_id);
+            let border_idle = if theme.dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.12)
+            };
+            let (bg, border, text_color) = if recording {
+                (theme.active_bg, theme.accent, theme.text_primary)
+            } else if conflict {
+                (
+                    rgba(0.92, 0.25, 0.25, if theme.dark { 0.16 } else { 0.10 }),
+                    rgba(0.92, 0.25, 0.25, 0.72),
+                    rgba(0.95, 0.34, 0.34, 0.98),
+                )
+            } else if hovered {
+                (theme.hover_bg, border_idle, theme.text_primary)
+            } else {
+                (
+                    theme.pill_bg,
+                    border_idle,
+                    if raw_hk.is_empty() {
+                        theme.text_secondary
+                    } else {
+                        theme.text_primary
+                    },
+                )
+            };
+            fill_rr(&self.dc, btn, 6.0, bg);
+            stroke_rr(&self.dc, btn, 6.0, if recording { 1.3 } else { 1.0 }, border);
+            let label = if recording {
+                crate::i18n::tr("请按下快捷键…").to_string()
+            } else if let Some(disp) = crate::hotkey::display_hotkey_string(raw_hk) {
+                if conflict {
+                    format!("{} ({})", disp, crate::i18n::tr("已被占用"))
+                } else {
+                    disp
+                }
+            } else {
+                crate::i18n::tr("未设置").to_string()
+            };
+            draw_text_s(&self.dc, &label, &self.fmt_badge, btn, text_color);
+            self.push_reset_btn_clipped(hr, reset_f, cfg, theme, view_top);
+        }
+
         unsafe {
             self.dc.PopAxisAlignedClip();
         }
@@ -5318,7 +5828,7 @@ impl SettingsWindow {
             "原生刷新率".to_string()
         };
         let stats = [
-            ("当前内存占用", format!("{:.1} MB", ws_mb), format!("独立占用 {:.1} MB", priv_mb)),
+            ("当前内存占用", format!("{:.1} MB", ws_mb), if crate::i18n::is_english() { format!("Private {:.1} MB", priv_mb) } else { format!("独立占用 {:.1} MB", priv_mb) }),
             ("图形渲染", if gpu.is_hardware { "D3D11 + D2D 1.3".to_string() } else { "软件兼容".to_string() }, gpu.gpu_name.clone()),
             ("实时刷新率", fps_val, fps_sub),
         ];
@@ -5537,6 +6047,70 @@ impl SettingsWindow {
                 &self.fmt_btn,
             );
         }
+
+        let io_card = Rect {
+            x: cx,
+            y: btn_y + 34.0 + 12.0,
+            w: cw,
+            h: 52.0,
+        };
+        draw_card(&self.dc, io_card, theme);
+        let io_sub = if self.config_io_status.is_empty() {
+            "导出或导入 wacisland.json，便于备份与分享配置"
+        } else {
+            self.config_io_status.as_str()
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            io_card,
+            IconKind::Folder,
+            "配置导出与导入",
+            io_sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            220.0,
+        );
+        let io_btn_w = 96.0;
+        let io_btn_h = 28.0;
+        let io_btn_y = io_card.y + (io_card.h - io_btn_h) * 0.5;
+        let btn_import = Rect {
+            x: io_card.x + io_card.w - 14.0 - io_btn_w,
+            y: io_btn_y,
+            w: io_btn_w,
+            h: io_btn_h,
+        };
+        let btn_export = Rect {
+            x: btn_import.x - 8.0 - io_btn_w,
+            y: io_btn_y,
+            w: io_btn_w,
+            h: io_btn_h,
+        };
+        self.zones.push(HitZone { id: ControlId::BtnExportConfig, rect: btn_export });
+        self.zones.push(HitZone { id: ControlId::BtnImportConfig, rect: btn_import });
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_export,
+            IconKind::Folder,
+            "导出配置",
+            false,
+            self.hovered == Some(ControlId::BtnExportConfig),
+            theme,
+            &self.fmt_btn,
+        );
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_import,
+            IconKind::Reset,
+            "导入配置",
+            false,
+            self.hovered == Some(ControlId::BtnImportConfig),
+            theme,
+            &self.fmt_btn,
+        );
     }
 
     fn render_resource_widget_tab(
@@ -5668,26 +6242,26 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        let gpu_match = if cfg.resource_gpu_id.is_empty() {
-            Some(crate::widgets::GPU_AUTO_LABEL)
-        } else {
-            self.gpu_choices
-                .iter()
-                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id))
-                .map(|(_, label)| label.as_str())
-        };
-        let gpu_missing = !cfg.resource_gpu_id.is_empty() && gpu_match.is_none();
-        let gpu_label = gpu_match.unwrap_or("原显卡不可用").to_string();
-        let gpu_sub = if gpu_missing {
-            "原选显卡不可用，已自动切回主力显卡".to_string()
+        let (gpu_label, gpu_missing) = resolve_dynamic_choice_label(
+            &self.gpu_choices,
+            &cfg.resource_gpu_id,
+            crate::widgets::GPU_AUTO_LABEL,
+            "原显卡不可用",
+        );
+        let gpu_sub: Cow<'static, str> = if gpu_missing {
+            Cow::Borrowed("原选显卡不可用，已自动切回主力显卡")
         } else if cfg.resource_gpu_id.is_empty() {
             if let Some((_, default_name)) = self.gpu_choices.get(1) {
-                format!("当前自动选中：{}", default_name)
+                if crate::i18n::is_english() {
+                    Cow::Owned(format!("Auto-selected: {}", default_name))
+                } else {
+                    Cow::Owned(format!("当前自动选中：{}", default_name))
+                }
             } else {
-                "默认自动监控主力显卡，也可手动切换".to_string()
+                Cow::Borrowed("默认自动监控主力显卡，也可手动切换")
             }
         } else {
-            "已手动指定监控显卡，点击右侧重置可恢复自动".to_string()
+            Cow::Borrowed("已手动指定监控显卡，点击右侧重置可恢复自动")
         };
         self.draw_dropdown_row(
             gpu_row, IconKind::Gpu, "监控显卡", &gpu_sub,
@@ -6000,17 +6574,84 @@ impl SettingsWindow {
     }
 
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
+        let mut ui_changed = false;
+        let mut cfg_changed = false;
+
+        if let Some((is_export, pick_res)) = self
+            .config_io_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            self.config_io_pending = false;
+            self.sync_telemetry_timer();
+            ui_changed = true;
+            match pick_res {
+                Ok(Some(path)) => {
+                    let p = std::path::Path::new(&path);
+                    if is_export {
+                        match cfg.export_to_path(p) {
+                            Ok(()) => {
+                                logger::info("CONFIG", &format!("Exported config -> {path}"));
+                                self.config_io_status = "已导出配置".to_string();
+                            }
+                            Err(e) => {
+                                logger::warn("CONFIG", &format!("Export config failed ({path}): {e}"));
+                                self.config_io_status = e;
+                            }
+                        }
+                    } else {
+                        match AppConfig::import_from_path(p) {
+                            Ok(imported) => {
+                                *cfg = imported;
+                                cfg.save();
+                                self.city_query_buf = cfg.weather_city_name.clone();
+                                logger::info("CONFIG", &format!("Imported config <- {path}"));
+                                self.config_io_status = "已导入配置".to_string();
+                                cfg_changed = true;
+                            }
+                            Err(e) => {
+                                logger::warn("CONFIG", &format!("Import config failed ({path}): {e}"));
+                                self.config_io_status = e;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.config_io_status = e;
+                }
+            }
+        }
+
+        if let Some(pick_res) = self.alarm_audio_pick_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.alarm_audio_pick_pending = false;
+            ui_changed = true;
+            match pick_res {
+                Ok(Some(path)) => {
+                    cfg.clock_alarm_custom_path = path;
+                    cfg.clock_alarm_ringtone = crate::clock::AlarmRingtone::Custom;
+                    cfg.save();
+                    cfg_changed = true;
+                    self.alarm_audio_pick_status.clear();
+                    self.try_preview_alarm_sound(cfg);
+                }
+                Ok(None) => self.alarm_audio_pick_status.clear(),
+                Err(err) => self.alarm_audio_pick_status = err,
+            }
+            self.sync_telemetry_timer();
+        }
+
         let result = self
             .city_search_slot
             .lock()
             .ok()
             .and_then(|mut g| g.take());
         let Some(res) = result else {
-            return (false, false);
+            return (ui_changed, cfg_changed);
         };
         self.city_search_pending = false;
         self.sync_telemetry_timer();
-        let mut cfg_changed = false;
         if let Some(err) = res.error {
             self.city_candidates.clear();
             cfg.weather_auto_location = true;
@@ -6022,9 +6663,17 @@ impl SettingsWindow {
             cfg.weather_auto_location = true;
             cfg.save();
             cfg_changed = true;
-            self.city_search_status = format!("未找到“{}”，已自动切回按网络定位", res.query);
+            self.city_search_status = if crate::i18n::is_english() {
+                format!("\"{}\" not found, reverted to auto location", res.query)
+            } else {
+                format!("未找到“{}”，已自动切回按网络定位", res.query)
+            };
         } else {
-            self.city_search_status = format!("找到 {} 个匹配城市，请点击选择", res.candidates.len());
+            self.city_search_status = if crate::i18n::is_english() {
+                format!("Found {} cities, click to select", res.candidates.len())
+            } else {
+                format!("找到 {} 个匹配城市，请点击选择", res.candidates.len())
+            };
             self.city_candidates = res.candidates;
         }
         (true, cfg_changed)
@@ -6063,14 +6712,25 @@ impl SettingsWindow {
         self.apply_input_insert(field, ins, cfg)
     }
 
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording_hotkey.is_some()
+    }
+
+    pub fn set_hotkey_conflicts(&mut self, visible: bool, expand: bool) {
+        self.hotkey_conflict_visible = visible;
+        self.hotkey_conflict_expand = expand;
+    }
+
     pub fn on_keydown(
         &mut self,
         vk: u32,
         ctrl: bool,
+        alt: bool,
         shift: bool,
+        win: bool,
         cfg: &mut AppConfig,
     ) -> (bool, bool) {
-        if let Some(capture) = self.capturing_hotkey {
+        if self.capturing_hotkey.is_some() {
             use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
             self.last_activity_at = Instant::now();
             let down = |key: i32| unsafe { (GetKeyState(key) as u16 & 0x8000) != 0 };
@@ -6090,18 +6750,12 @@ impl SettingsWindow {
             // A bare global key would hijack normal typing, so require a modifier.
             if modifiers == 0 { return (false, false); }
             let encoded = crate::config::encode_hotkey(modifiers, vk);
-            let (name, applied) = match capture {
-                HotkeyCapture::Passthrough => {
+            let applied = {
                     cfg.passthrough_hotkey = encoded;
                     cfg.sanitize();
-                    ("Passthrough", cfg.passthrough_hotkey)
-                }
-                HotkeyCapture::Hide => {
-                    cfg.hide_hotkey = encoded;
-                    cfg.sanitize();
-                    ("Hide island", cfg.hide_hotkey)
-                }
-            };
+                    cfg.passthrough_hotkey
+                };
+            let name = "Passthrough";
             cfg.save();
             self.capturing_hotkey = None;
             logger::info(
@@ -6109,6 +6763,43 @@ impl SettingsWindow {
                 &format!("{name} hotkey -> {}", crate::config::format_hotkey(applied)),
             );
             return (true, true);
+        }
+        if let Some(slot) = self.recording_hotkey {
+            if vk == 0x1B {
+                self.recording_hotkey = None;
+                return (true, false);
+            }
+            if (vk == 0x08 || vk == 0x2E) && !ctrl && !alt && !shift && !win {
+                match slot {
+                    HotkeySlot::ToggleVisible => cfg.hotkey_toggle_visible.clear(),
+                    HotkeySlot::ToggleExpand => cfg.hotkey_toggle_expand.clear(),
+                }
+                self.recording_hotkey = None;
+                return (true, true);
+            }
+            if crate::hotkey::is_modifier_vk(vk) {
+                return (false, false);
+            }
+            if let Some(spec) = crate::hotkey::HotkeySpec::from_input(ctrl, alt, shift, win, vk) {
+                let canon = spec.format_canonical();
+                match slot {
+                    HotkeySlot::ToggleVisible => {
+                        if cfg.hotkey_toggle_expand == canon {
+                            cfg.hotkey_toggle_expand.clear();
+                        }
+                        cfg.hotkey_toggle_visible = canon;
+                    }
+                    HotkeySlot::ToggleExpand => {
+                        if cfg.hotkey_toggle_visible == canon {
+                            cfg.hotkey_toggle_visible.clear();
+                        }
+                        cfg.hotkey_toggle_expand = canon;
+                    }
+                }
+                self.recording_hotkey = None;
+                return (true, true);
+            }
+            return (false, false);
         }
         if self.search_focused {
             match vk {
@@ -6199,6 +6890,9 @@ impl SettingsWindow {
             0x0D => {
                 if field == WeatherInputField::CityQuery {
                     self.trigger_city_search(cfg);
+                    (true, false)
+                } else if field == WeatherInputField::ClockCityQuery {
+                    self.focused_input = None;
                     (true, false)
                 } else if matches!(
                     field,
@@ -6393,6 +7087,8 @@ impl SettingsWindow {
             WeatherInputField::CalendarDate => self.cal_date_buf.clone(),
             WeatherInputField::CalendarTime => self.cal_time_buf.clone(),
             WeatherInputField::CalendarEndTime => self.cal_end_time_buf.clone(),
+            WeatherInputField::GameModeProcesses => cfg.game_mode_processes.clone(),
+            WeatherInputField::ClockCityQuery => self.clock_city_query_buf.clone(),
         }
     }
 
@@ -6406,6 +7102,8 @@ impl SettingsWindow {
             WeatherInputField::CalendarTitle => (40, false),
             WeatherInputField::CalendarDate => (10, false),
             WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => (5, false),
+            WeatherInputField::GameModeProcesses => (512, true),
+            WeatherInputField::ClockCityQuery => (32, false),
         }
     }
 
@@ -6444,6 +7142,12 @@ impl SettingsWindow {
             WeatherInputField::CalendarDate => f(&mut self.cal_date_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarTime => f(&mut self.cal_time_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarEndTime => f(&mut self.cal_end_time_buf, &mut caret, &mut anchor),
+            WeatherInputField::GameModeProcesses => f(&mut cfg.game_mode_processes, &mut caret, &mut anchor),
+            WeatherInputField::ClockCityQuery => {
+                let c = f(&mut self.clock_city_query_buf, &mut caret, &mut anchor);
+                if c { self.clock_city_scroll = 0; }
+                c
+            }
         };
         self.input_caret = caret;
         self.input_anchor = anchor;
@@ -6487,7 +7191,23 @@ impl SettingsWindow {
 
     const INPUT_LAYOUT_MAX_W: f32 = 32768.0;
 
-    fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
+    fn create_input_text_layout(
+        &self,
+        text: &str,
+        height: f32,
+    ) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            self.dwrite_factory
+                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, height)
+                .ok()
+        })
+    }
+
+    fn layout_caret_x(
+        layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+        text: &str,
+        char_idx: usize,
+    ) -> f32 {
         if text.is_empty() || char_idx == 0 {
             return 0.0;
         }
@@ -6496,73 +7216,64 @@ impl SettingsWindow {
             .take(char_idx)
             .map(|c| c.len_utf16() as u32)
             .sum();
-        crate::gfx::with_utf16(text, |wide| unsafe {
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
-            else {
-                return 0.0;
-            };
-            let mut px = 0.0f32;
-            let mut py = 0.0f32;
-            let mut metrics =
-                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestTextPosition(utf16_pos, false, &mut px, &mut py, &mut metrics)
-                .is_ok()
-            {
-                px.max(0.0)
-            } else {
-                0.0
-            }
-        })
+        let mut px = 0.0f32;
+        let mut py = 0.0f32;
+        let mut metrics =
+            windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestTextPosition(utf16_pos, false, &mut px, &mut py, &mut metrics)
+        }
+        .is_ok()
+        {
+            px.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
+        if text.is_empty() || char_idx == 0 {
+            return 0.0;
+        }
+        let Some(layout) = self.create_input_text_layout(text, 26.0) else {
+            return 0.0;
+        };
+        Self::layout_caret_x(&layout, text, char_idx)
     }
 
     fn hit_test_input_x(&self, text: &str, local_x: f32) -> usize {
         if text.is_empty() || local_x <= 0.0 {
             return 0;
         }
-        crate::gfx::with_utf16(text, |wide| unsafe {
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
-            else {
-                return text.chars().count();
-            };
-            let mut is_trailing = windows::Win32::Foundation::BOOL(0);
-            let mut is_inside = windows::Win32::Foundation::BOOL(0);
-            let mut metrics =
-                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestPoint(local_x, 12.0, &mut is_trailing, &mut is_inside, &mut metrics)
-                .is_err()
-            {
-                return text.chars().count();
+        let Some(layout) = self.create_input_text_layout(text, 26.0) else {
+            return text.chars().count();
+        };
+        let mut is_trailing = windows::Win32::Foundation::BOOL(0);
+        let mut is_inside = windows::Win32::Foundation::BOOL(0);
+        let mut metrics =
+            windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestPoint(local_x, 12.0, &mut is_trailing, &mut is_inside, &mut metrics)
+        }
+        .is_err()
+        {
+            return text.chars().count();
+        }
+        let target_u16 = metrics.textPosition as usize + usize::from(is_trailing.as_bool());
+        let mut u16_acc = 0usize;
+        for (ci, ch) in text.chars().enumerate() {
+            if u16_acc >= target_u16 {
+                return ci;
             }
-            let target_u16 =
-                metrics.textPosition as usize + usize::from(is_trailing.as_bool());
-            let mut u16_acc = 0usize;
-            for (ci, ch) in text.chars().enumerate() {
-                if u16_acc >= target_u16 {
-                    return ci;
-                }
-                u16_acc += ch.len_utf16();
-            }
-            text.chars().count()
-        })
+            u16_acc += ch.len_utf16();
+        }
+        text.chars().count()
     }
 
     fn compute_input_scroll_x(&self, text: &str, caret: usize, inner_w: f32) -> f32 {
-        let cx = self.caret_x_for_index(text, caret);
-        let pad = 6.0;
-        if cx > inner_w - pad {
-            (cx - (inner_w - pad)).max(0.0)
-        } else {
-            0.0
-        }
+        scroll_x_for_caret(self.caret_x_for_index(text, caret), inner_w)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn draw_editable_input_box(
         &mut self,
@@ -6576,8 +7287,9 @@ impl SettingsWindow {
         unfocused_bg: D2D1_COLOR_F,
     ) {
         let id = ControlId::InputWeather(field);
-        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone { id, rect: box_r });
+        let clip_bottom = if clip_top > 0.0 { SETTINGS_H_DIP - 10.0 } else { SETTINGS_H_DIP };
+        if let Some(cr) = clip_rect_y(box_r, clip_top, clip_bottom) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         let focused = self.focused_input == Some(field);
         let hovered = self.hovered == Some(id);
@@ -6605,8 +7317,8 @@ impl SettingsWindow {
                 .PushAxisAlignedClip(&inner_r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        if val.is_empty() {
-            if !focused {
+        if !focused {
+            if val.is_empty() {
                 draw_text_s(
                     &self.dc,
                     placeholder,
@@ -6615,67 +7327,82 @@ impl SettingsWindow {
                     theme.text_muted,
                 );
             } else {
-                let caret_r = Rect {
-                    x: inner_r.x + 0.5,
-                    y: inner_r.y + (inner_r.h - 15.0) * 0.5,
-                    w: 1.4,
-                    h: 15.0,
+                let disp: std::borrow::Cow<'_, str> = if mask {
+                    std::borrow::Cow::Owned(mask_secret_display(val))
+                } else {
+                    std::borrow::Cow::Borrowed(val)
                 };
-                fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
-                self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
+                // 未聚焦输入框跳过 i18n::tr 与搜索索引追踪，避免密码/URL 泄漏或误译
+                draw_text_raw_s(
+                    &self.dc,
+                    &disp,
+                    &self.fmt_input,
+                    Rect { w: Self::INPUT_LAYOUT_MAX_W, ..inner_r },
+                    theme.text_primary,
+                );
             }
-        } else if !focused {
-            let disp = if mask && val.len() > 6 {
-                format!("{}••••{}", &val[..3], &val[val.len() - 3..])
-            } else {
-                val.to_string()
-            };
-            draw_text_s(
-                &self.dc,
-                &disp,
-                &self.fmt_input,
-                Rect { w: Self::INPUT_LAYOUT_MAX_W, ..inner_r },
-                theme.text_primary,
-            );
         } else {
-            let char_len = val.chars().count();
-            let caret = self.input_caret.min(char_len);
-            let anchor = self.input_anchor.min(char_len);
-            let scroll_x = self.compute_input_scroll_x(val, caret, inner_r.w);
-            let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
-            if sel_s < sel_e {
-                let x0 = self.caret_x_for_index(val, sel_s) - scroll_x;
-                let x1 = self.caret_x_for_index(val, sel_e) - scroll_x;
-                if x1 > x0 {
-                    let sel_r = Rect {
-                        x: inner_r.x + x0,
-                        y: inner_r.y + (inner_r.h - 16.0) * 0.5,
-                        w: (x1 - x0).max(2.0),
-                        h: 16.0,
-                    };
-                    fill_rr(
+            let caret_offset_x = if val.is_empty() {
+                0.5
+            } else {
+                let char_len = val.chars().count();
+                let caret = self.input_caret.min(char_len);
+                let anchor = self.input_anchor.min(char_len);
+                let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
+                let layout = self.create_input_text_layout(val, inner_r.h);
+                let caret_raw_x = layout
+                    .as_ref()
+                    .map_or(0.0, |l| Self::layout_caret_x(l, val, caret));
+                let scroll_x = scroll_x_for_caret(caret_raw_x, inner_r.w);
+                if sel_s < sel_e {
+                    if let Some(l) = layout.as_ref() {
+                        let x0 = Self::layout_caret_x(l, val, sel_s) - scroll_x;
+                        let x1 = Self::layout_caret_x(l, val, sel_e) - scroll_x;
+                        if x1 > x0 {
+                            let sel_r = Rect {
+                                x: inner_r.x + x0,
+                                y: inner_r.y + (inner_r.h - 16.0) * 0.5,
+                                w: (x1 - x0).max(2.0),
+                                h: 16.0,
+                            };
+                            fill_rr(
+                                &self.dc,
+                                sel_r,
+                                2.5,
+                                rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
+                            );
+                        }
+                    }
+                }
+                if let Some(l) = layout.as_ref() {
+                    draw_text_layout_s(
                         &self.dc,
-                        sel_r,
-                        2.5,
-                        rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
+                        l,
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                            x: inner_r.x - scroll_x,
+                            y: inner_r.y,
+                        },
+                        inner_r,
+                        theme.text_primary,
+                    );
+                } else {
+                    draw_text_raw_s(
+                        &self.dc,
+                        val,
+                        &self.fmt_input,
+                        Rect {
+                            x: inner_r.x - scroll_x,
+                            y: inner_r.y,
+                            w: Self::INPUT_LAYOUT_MAX_W,
+                            h: inner_r.h,
+                        },
+                        theme.text_primary,
                     );
                 }
-            }
-            draw_text_s(
-                &self.dc,
-                val,
-                &self.fmt_input,
-                Rect {
-                    x: inner_r.x - scroll_x,
-                    y: inner_r.y,
-                    w: Self::INPUT_LAYOUT_MAX_W,
-                    h: inner_r.h,
-                },
-                theme.text_primary,
-            );
-            let cx = self.caret_x_for_index(val, caret) - scroll_x;
+                caret_raw_x - scroll_x
+            };
             let caret_r = Rect {
-                x: inner_r.x + cx,
+                x: inner_r.x + caret_offset_x,
                 y: inner_r.y + (inner_r.h - 15.0) * 0.5,
                 w: 1.4,
                 h: 15.0,
@@ -6882,7 +7609,11 @@ impl SettingsWindow {
         let loc_sub = if cfg.weather_auto_location {
             "默认按当前网络自动定位，也可手动搜索切换城市".to_string()
         } else if !cfg.weather_city_name.is_empty() {
-            format!("当前城市：{}，可在下方重新搜索切换", cfg.weather_city_name)
+            if crate::i18n::is_english() {
+                format!("Current city: {}, search below to change", cfg.weather_city_name)
+            } else {
+                format!("当前城市：{}，可在下方重新搜索切换", cfg.weather_city_name)
+            }
         } else {
             "在下方输入城市名搜索并点选".to_string()
         };
@@ -7050,7 +7781,7 @@ impl SettingsWindow {
             x: cx,
             y: 52.0,
             w: cw,
-            h: if cfg.clipboard_widget_enabled { row_h * 2.0 } else { row_h },
+            h: if cfg.clipboard_widget_enabled { row_h * 3.0 } else { row_h },
         };
         draw_card(&self.dc, card1, theme);
 
@@ -7101,9 +7832,45 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r1,
+            IconKind::Log,
+            "剪贴板点击自动粘贴",
+            "点击剪贴板记录后自动粘贴到当前输入框",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let auto_paste_toggle = Rect {
+            x: r1.x + r1.w - 78.0,
+            y: r1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::ToggleClipboardAutoPaste,
+            rect: auto_paste_toggle,
+        });
+        draw_toggle(
+            &self.dc,
+            auto_paste_toggle,
+            cfg.clipboard_auto_paste,
+            self.hovered == Some(ControlId::ToggleClipboardAutoPaste),
+            theme,
+        );
+        self.push_reset_btn(r1, ResetField::ClipboardAutoPaste, cfg, theme);
+
+        let r2 = Rect {
+            y: card1.y + row_h * 2.0,
+            h: row_h,
+            ..card1
+        };
         let max_label = format!("{} 条", cfg.clipboard_max_items);
         self.draw_dropdown_row(
-            r1, IconKind::WidgetExpand, "历史保留条数", "超出条数后自动清理最早的未固定记录",
+            r2, IconKind::WidgetExpand, "历史保留条数", "超出条数后自动清理最早的未固定记录",
             DropdownKind::ClipboardMaxItems, &max_label,
             Some(ResetField::ClipboardMaxItems), None, cfg, theme,
         );
@@ -7280,149 +8047,214 @@ impl SettingsWindow {
         );
     }
 
-    fn render_clock_widget_tab(
-        &mut self,
-        cx: f32,
-        cw: f32,
-        cfg: &AppConfig,
-        theme: &Theme,
-    ) {
-        draw_text_s(
-            &self.dc,
-            "时钟计时",
-            &self.fmt_page_title,
-            Rect { x: cx, y: 16.0, w: cw, h: 24.0 },
-            theme.text_primary,
-        );
-
+    fn render_clock_widget_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
+        draw_text_s(&self.dc, "时钟计时", &self.fmt_page_title, Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary);
+        let (clip_top, clip_bottom) = (48.0, SETTINGS_H_DIP - 10.0);
+        let clip_range = Some((clip_top, clip_bottom));
+        let push_zone = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            if let Some(cr) = clip_rect_y(rect, clip_top, clip_bottom) { zones.push(HitZone { id, rect: cr }); }
+        };
         let row_h = 46.0;
-        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        // 绘制前先预计算总高度并 clamp scroll_y，避免折叠卡片或搜索收窄时单帧过卷空白
+        let matched = if cfg.clock_widget_enabled {
+            crate::clock::search_world_cities(&self.clock_city_query_buf, self.clock_city_region, usize::MAX)
+        } else {
+            Vec::new()
+        };
+        let total_matched = matched.len();
+        let visible_cities = total_matched.min(6);
+        let (sound_h, city_card_h) = (
+            row_h * if cfg.clock_alarm_sound { 4.0 } else { 1.0 },
+            row_h + 74.0 + visible_cities.max(1) as f32 * 30.0,
+        );
+        let total_bottom = if cfg.clock_widget_enabled {
+            self.clock_city_max_scroll = total_matched.saturating_sub(visible_cities);
+            self.clock_city_scroll = self.clock_city_scroll.min(self.clock_city_max_scroll);
+            52.0 + row_h + 10.0 + row_h + 10.0 + sound_h + 10.0 + city_card_h + 10.0 + row_h * 4.0 + 10.0 + 48.0
+        } else {
+            self.clock_city_max_scroll = 0;
+            self.clock_city_scroll = 0;
+            self.clock_city_list_rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+            clip_bottom
+        };
+        self.max_scroll_y = (total_bottom - clip_bottom).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F { left: cx - 2.0, top: clip_top, right: cx + cw + 2.0, bottom: clip_bottom },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = 52.0 - self.scroll_y;
+        let card1 = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, card1, theme);
         let show_expand_dd = cfg.clock_widget_enabled && cfg.widget_expand_enabled;
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            card1,
-            IconKind::Delay,
-            "开启时钟计时",
-            "支持世界时钟、闹钟、秒表与番茄钟倒计时",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            if show_expand_dd { 174.0 } else { 88.0 },
-        );
-        let toggle = Rect {
-            x: card1.x + card1.w - 78.0,
-            y: card1.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
+        draw_setting_row_header(&self.dc, &mut self.svg, card1, IconKind::Delay, "开启时钟计时", "支持世界时钟、闹钟、秒表与番茄钟倒计时", theme, &self.fmt_row_title, &self.fmt_row_sub, if show_expand_dd { 174.0 } else { 88.0 });
+        let toggle = Rect { x: card1.x + card1.w - 78.0, y: card1.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         if show_expand_dd {
             let w = self.dropdown_width(DropdownKind::ClockExpandMode, 140.0);
-            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
-            self.draw_inline_dropdown(dd_exp, DropdownKind::ClockExpandMode, cfg.clock_expand_mode.label_zh(), None, theme);
+            self.draw_inline_dropdown(Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 }, DropdownKind::ClockExpandMode, cfg.clock_expand_mode.label_zh(), clip_range, theme);
         }
-        self.zones.push(HitZone { id: ControlId::ToggleClockWidget, rect: toggle });
+        push_zone(&mut self.zones, ControlId::ToggleClockWidget, toggle);
         draw_toggle(&self.dc, toggle, cfg.clock_widget_enabled, self.hovered == Some(ControlId::ToggleClockWidget), theme);
-        self.push_reset_btn(card1, ResetField::ClockWidgetEnabled, cfg, theme);
+        self.push_reset_btn_clipped(card1, ResetField::ClockWidgetEnabled, cfg, theme, clip_top);
 
         if !cfg.clock_widget_enabled {
-            self.max_scroll_y = 0.0;
-            self.scroll_y = 0.0;
+            unsafe { self.dc.PopAxisAlignedClip(); }
             return;
         }
 
-        let mut y = card1.y + card1.h + 12.0;
+        y += row_h + 10.0;
         let style_card = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, style_card, theme);
-        self.draw_dropdown_row(
-            style_card,
-            IconKind::Style,
-            "灵动岛显示样式",
-            "选择收起时在灵动岛上展示的时钟样式",
-            DropdownKind::ClockStyle,
-            cfg.clock_style.label_zh(),
-            Some(ResetField::ClockStyle),
-            None,
-            cfg,
-            theme,
-        );
-        y += row_h + 12.0;
+        self.draw_dropdown_row(style_card, IconKind::Style, "灵动岛显示样式", "选择收起时在灵动岛上展示的时钟样式", DropdownKind::ClockStyle, cfg.clock_style.label_zh(), Some(ResetField::ClockStyle), clip_range, cfg, theme);
+        y += row_h + 10.0;
 
-        let sound_card = Rect { x: cx, y, w: cw, h: row_h };
+        // 闹钟铃声与音量分组卡片
+        let sound_card = Rect { x: cx, y, w: cw, h: sound_h };
         draw_card(&self.dc, sound_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            sound_card,
-            IconKind::Bell,
-            "闹钟与计时提示音",
-            "闹钟或倒计时结束时播放提示音",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            88.0,
-        );
-        let snd_toggle = Rect {
-            x: sound_card.x + sound_card.w - 78.0,
-            y: sound_card.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        self.zones.push(HitZone { id: ControlId::ToggleClockAlarmSound, rect: snd_toggle });
+        let sr0 = Rect { x: cx, y, w: cw, h: row_h };
+        draw_setting_row_header(&self.dc, &mut self.svg, sr0, IconKind::Bell, "闹钟与计时提示音", "闹钟或倒计时结束时播放提示音", theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+        let snd_toggle = Rect { x: sr0.x + sr0.w - 78.0, y: sr0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone(&mut self.zones, ControlId::ToggleClockAlarmSound, snd_toggle);
         draw_toggle(&self.dc, snd_toggle, cfg.clock_alarm_sound, self.hovered == Some(ControlId::ToggleClockAlarmSound), theme);
-        self.push_reset_btn(sound_card, ResetField::ClockAlarmSound, cfg, theme);
-        y += row_h + 12.0;
+        self.push_reset_btn_clipped(sr0, ResetField::ClockAlarmSound, cfg, theme, clip_top);
 
-        // Pomodoro group card (4 rows)
+        if cfg.clock_alarm_sound {
+            let sr1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
+            let (dd_w, prev_w) = (self.dropdown_width(DropdownKind::ClockAlarmRingtone, 118.0), 56.0);
+            draw_setting_row_header(&self.dc, &mut self.svg, sr1, IconKind::Music, "闹钟铃声", "内置 7 款高响度铃声，也可选用本地自定义音频", theme, &self.fmt_row_title, &self.fmt_row_sub, dd_w + prev_w + 54.0);
+            let dd_r = Rect { x: sr1.x + sr1.w - 40.0 - dd_w, y: sr1.y + (row_h - 24.0) * 0.5, w: dd_w, h: 24.0 };
+            let prev_r = Rect { x: dd_r.x - 6.0 - prev_w, y: dd_r.y, w: prev_w, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::BtnClockAlarmPreview, prev_r);
+            draw_action_button(&self.dc, &mut self.svg, prev_r, IconKind::Play, "试听", false, self.hovered == Some(ControlId::BtnClockAlarmPreview), theme, &self.fmt_btn);
+            self.draw_inline_dropdown(dd_r, DropdownKind::ClockAlarmRingtone, cfg.clock_alarm_ringtone.label_zh(), clip_range, theme);
+            self.push_reset_btn_clipped(sr1, ResetField::ClockAlarmRingtone, cfg, theme, clip_top);
+
+            let sr2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
+            let has_custom = !cfg.clock_alarm_custom_path.is_empty();
+            let custom_sub = if !self.alarm_audio_pick_status.is_empty() {
+                self.alarm_audio_pick_status.clone()
+            } else if let Some(fname) = crate::alarm_audio::display_custom_audio_name(&cfg.clock_alarm_custom_path) {
+                format!("{}{fname}", crate::i18n::pick("当前音频：", "Selected: "))
+            } else {
+                "支持 WAV / MP3 / M4A / AAC / FLAC / WMA / OGG".to_string()
+            };
+            let (pick_w, clear_w) = (88.0, if has_custom { 48.0 } else { 0.0 });
+            draw_setting_row_header(&self.dc, &mut self.svg, sr2, IconKind::Folder, "自定义本地音频", &custom_sub, theme, &self.fmt_row_title, &self.fmt_row_sub, pick_w + clear_w + 58.0);
+            let pick_r = Rect { x: sr2.x + sr2.w - 40.0 - pick_w, y: sr2.y + (row_h - 24.0) * 0.5, w: pick_w, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::BtnClockAlarmPickFile, pick_r);
+            draw_action_button(&self.dc, &mut self.svg, pick_r, IconKind::Folder, if self.alarm_audio_pick_pending { "选择中" } else { "选择文件" }, false, self.hovered == Some(ControlId::BtnClockAlarmPickFile), theme, &self.fmt_btn);
+            if has_custom {
+                let clr_r = Rect { x: pick_r.x - 6.0 - clear_w, y: pick_r.y, w: clear_w, h: 24.0 };
+                push_zone(&mut self.zones, ControlId::BtnClockAlarmClearFile, clr_r);
+                draw_action_button(&self.dc, &mut self.svg, clr_r, IconKind::Close, "清除", false, self.hovered == Some(ControlId::BtnClockAlarmClearFile), theme, &self.fmt_btn);
+            }
+            self.push_reset_btn_clipped(sr2, ResetField::ClockAlarmCustomAudio, cfg, theme, clip_top);
+
+            let sr3 = Rect { x: cx, y: y + row_h * 3.0, w: cw, h: row_h };
+            draw_setting_row_header(&self.dc, &mut self.svg, sr3, IconKind::Volume, "闹钟音量", "独立调整闹钟与倒计时铃声响度，松手自动试听", theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0);
+            let vol_s = Rect { x: sr3.x + sr3.w - 226.0, y: sr3.y + 11.0, w: 128.0, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::SliderClockAlarmVolume, vol_s);
+            let vol_r = cfg.clock_alarm_volume_percent.saturating_sub(crate::alarm_audio::ALARM_VOLUME_MIN) as f32
+                / (crate::alarm_audio::ALARM_VOLUME_MAX - crate::alarm_audio::ALARM_VOLUME_MIN) as f32;
+            draw_slider(&self.dc, vol_s, vol_r, &format!("{}%", cfg.clock_alarm_volume_percent), self.hovered == Some(ControlId::SliderClockAlarmVolume), self.dragging_slider == Some(ControlId::SliderClockAlarmVolume), theme, &self.fmt_badge);
+            self.push_reset_btn_clipped(sr3, ResetField::ClockAlarmVolume, cfg, theme, clip_top);
+        }
+        y += sound_card.h + 10.0;
+
+        // 世界时钟城市库与即时搜索卡片（191 座全球主流城市，列表内支持滚轮翻阅）
+        let city_card = Rect { x: cx, y, w: cw, h: city_card_h };
+        draw_card(&self.dc, city_card, theme);
+        let def_name = (!cfg.clock_default_city.is_empty()).then(|| crate::clock::find_world_city(&cfg.clock_default_city).map(|c| c.display_name())).flatten();
+        let added_n = cfg.clock_world_cities.len();
+        let range_tag = if total_matched > visible_cities {
+            let (s, e) = (self.clock_city_scroll + 1, (self.clock_city_scroll + visible_cities).min(total_matched));
+            if crate::i18n::is_english() { format!(" · {s}–{e}/{total_matched} (Scroll)") } else { format!(" · 第 {s}–{e}/{total_matched}（滚轮浏览）") }
+        } else {
+            String::new()
+        };
+        let city_sub = match (crate::i18n::is_english(), def_name) {
+            (true, Some(dn)) => format!("{added_n} added · Default: {dn}{range_tag}"),
+            (true, None) => format!("{added_n} added · {total_matched} cities{range_tag}"),
+            (false, Some(dn)) => format!("已添加 {added_n} 城 · 默认：{dn}{range_tag}"),
+            (false, None) => format!("已添加 {added_n} 城 · 共 {total_matched} 城可搜索{range_tag}"),
+        };
+        let city_hdr = Rect { h: row_h, ..city_card };
+        draw_setting_row_header(&self.dc, &mut self.svg, city_hdr, IconKind::Globe, "世界时钟城市", &city_sub, theme, &self.fmt_row_title, &self.fmt_row_sub, 48.0);
+        self.push_reset_btn_clipped(city_hdr, ResetField::ClockWorldCities, cfg, theme, clip_top);
+
+        let q_r = Rect { x: city_card.x + 14.0, y: city_card.y + row_h + 4.0, w: city_card.w - 28.0, h: 28.0 };
+        let q_val = self.clock_city_query_buf.clone();
+        self.draw_editable_input_box(q_r, WeatherInputField::ClockCityQuery, &q_val, "搜索城市、国家、拼音缩写或 UTC 偏移（如 旧金山 / NYC / +9）…", false, clip_top, theme, theme.pill_bg);
+
+        let (reg_y, reg_w) = (q_r.y + 34.0, ((city_card.w - 58.0) / 6.0).floor().max(48.0));
+        for (ri, reg) in crate::clock::WorldRegion::ALL.iter().copied().enumerate() {
+            let rr = Rect { x: city_card.x + 14.0 + ri as f32 * (reg_w + 6.0), y: reg_y, w: reg_w, h: 22.0 };
+            let (id, active) = (ControlId::BtnClockCityRegion(reg), self.clock_city_region == reg);
+            fill_rr(&self.dc, rr, 7.0, if active { theme.active_bg } else if self.hovered == Some(id) { theme.hover_bg } else { theme.pill_bg });
+            draw_text_s(&self.dc, reg.label_zh(), &self.fmt_btn, rr, if active { theme.accent } else { theme.text_secondary });
+            push_zone(&mut self.zones, id, rr);
+        }
+
+        let list_top = reg_y + 28.0;
+        let list_h = visible_cities.max(1) as f32 * 30.0;
+        self.clock_city_list_rect = clip_rect_y(Rect { x: city_card.x + 6.0, y: reg_y, w: city_card.w - 12.0, h: list_h + 28.0 }, clip_top, clip_bottom)
+            .unwrap_or(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+        let mut list_y = list_top;
+        if matched.is_empty() {
+            draw_text_s(&self.dc, "未找到匹配城市", &self.fmt_row_sub, Rect { x: city_card.x + 16.0, y: list_y + 4.0, w: city_card.w - 32.0, h: 22.0 }, theme.text_muted);
+        } else {
+            let right_sb = if self.clock_city_max_scroll > 0 { 8.0 } else { 0.0 };
+            for &city in matched.iter().skip(self.clock_city_scroll).take(visible_cities) {
+                let row_r = Rect { x: city_card.x + 14.0, y: list_y, w: city_card.w - 28.0 - right_sb, h: 26.0 };
+                let (added, is_def) = (cfg.clock_world_cities.iter().any(|id| id == city.id), cfg.clock_default_city == city.id);
+                fill_rr(&self.dc, row_r, 7.0, if added { theme.active_bg } else { theme.pill_bg });
+                let title_str = format!("{} · {} ({})", crate::i18n::tr(city.display_name()), crate::i18n::tr(city.display_country()), crate::clock::current_city_utc_offset_label(city));
+                draw_text_s(&self.dc, &title_str, &self.fmt_row_sub, Rect { x: row_r.x + 10.0, y: row_r.y + 4.0, w: (row_r.w - 134.0).max(80.0), h: 18.0 }, if added { theme.text_primary } else { theme.text_secondary });
+                let (tog_r, tog_id) = (Rect { x: row_r.x + row_r.w - 64.0, y: row_r.y + 3.0, w: 60.0, h: 20.0 }, ControlId::BtnClockCityToggle(city.id));
+                fill_rr(&self.dc, tog_r, 6.0, if added { theme.accent } else if self.hovered == Some(tog_id) { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(&self.dc, if added { "已添加" } else { "+ 添加" }, &self.fmt_badge, tog_r, if added { theme.accent_fg } else { theme.text_primary });
+                push_zone(&mut self.zones, tog_id, tog_r);
+                let (def_r, def_id) = (Rect { x: tog_r.x - 56.0, y: row_r.y + 3.0, w: 50.0, h: 20.0 }, ControlId::BtnClockCityDefault(city.id));
+                if is_def || self.hovered == Some(def_id) { fill_rr(&self.dc, def_r, 6.0, if is_def { theme.active_bg } else { theme.hover_bg }); }
+                draw_text_s(&self.dc, if is_def { "★ 默认" } else { "☆ 默认" }, &self.fmt_badge, def_r, if is_def { theme.accent } else { theme.text_muted });
+                push_zone(&mut self.zones, def_id, def_r);
+                list_y += 30.0;
+            }
+            if self.clock_city_max_scroll > 0 {
+                let track_h = (list_h - 4.0).max(24.0);
+                let thumb_h = (track_h * (visible_cities as f32 / total_matched as f32)).clamp(18.0, track_h);
+                let frac = self.clock_city_scroll as f32 / self.clock_city_max_scroll as f32;
+                fill_rr(&self.dc, Rect { x: city_card.x + city_card.w - 17.5, y: list_top + (track_h - thumb_h) * frac, w: 3.5, h: thumb_h }, 1.75, theme.hover_bg);
+            }
+        }
+        y += city_card.h + 10.0;
+
+        // 番茄钟分组卡片（4 行）
         let pomo_card = Rect { x: cx, y, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, pomo_card, theme);
         let focus_val = format!("{} 分钟", cfg.clock_pomo_focus_min);
         let short_val = format!("{} 分钟", cfg.clock_pomo_short_break_min);
         let long_val = format!("{} 分钟", cfg.clock_pomo_long_break_min);
-        let r0 = Rect { x: cx, y, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r0, IconKind::Delay, "番茄钟专注时长", "设置每轮专注倒计时的分钟数",
-            DropdownKind::ClockPomoFocus, &focus_val, Some(ResetField::ClockPomoFocus), None, cfg, theme,
-        );
-
-        let r1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r1, IconKind::Idle, "番茄钟短休息时长", "设置专注结束后的短休息分钟数",
-            DropdownKind::ClockPomoShortBreak, &short_val, Some(ResetField::ClockPomoShortBreak), None, cfg, theme,
-        );
-
-        let r2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r2, IconKind::Idle, "番茄钟长休息时长", "设置每四轮专注后的长休息分钟数",
-            DropdownKind::ClockPomoLongBreak, &long_val, Some(ResetField::ClockPomoLongBreak), None, cfg, theme,
-        );
-
+        for (i, icon, title, sub, dd, val, rf) in [
+            (0.0, IconKind::Delay, "番茄钟专注时长", "设置每轮专注倒计时的分钟数", DropdownKind::ClockPomoFocus, focus_val.as_str(), ResetField::ClockPomoFocus),
+            (1.0, IconKind::Idle, "番茄钟短休息时长", "设置专注结束后的短休息分钟数", DropdownKind::ClockPomoShortBreak, short_val.as_str(), ResetField::ClockPomoShortBreak),
+            (2.0, IconKind::Idle, "番茄钟长休息时长", "设置每四轮专注后的长休息分钟数", DropdownKind::ClockPomoLongBreak, long_val.as_str(), ResetField::ClockPomoLongBreak),
+        ] {
+            self.draw_dropdown_row(Rect { x: cx, y: y + row_h * i, w: cw, h: row_h }, icon, title, sub, dd, val, Some(rf), clip_range, cfg, theme);
+        }
         let r3 = Rect { x: cx, y: y + row_h * 3.0, w: cw, h: row_h };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r3,
-            IconKind::Motion,
-            "自动进入下一阶段",
-            "番茄钟每阶段结束后自动开始下一阶段",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            88.0,
-        );
-        let auto_toggle = Rect {
-            x: r3.x + r3.w - 78.0,
-            y: r3.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        self.zones.push(HitZone { id: ControlId::ToggleClockPomoAutoNext, rect: auto_toggle });
+        draw_setting_row_header(&self.dc, &mut self.svg, r3, IconKind::Motion, "自动进入下一阶段", "番茄钟每阶段结束后自动开始下一阶段", theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+        let auto_toggle = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone(&mut self.zones, ControlId::ToggleClockPomoAutoNext, auto_toggle);
         draw_toggle(&self.dc, auto_toggle, cfg.clock_pomo_auto_next, self.hovered == Some(ControlId::ToggleClockPomoAutoNext), theme);
-        self.push_reset_btn(r3, ResetField::ClockPomoAutoNext, cfg, theme);
-
-        self.max_scroll_y = 0.0;
-        self.scroll_y = 0.0;
+        self.push_reset_btn_clipped(r3, ResetField::ClockPomoAutoNext, cfg, theme, clip_top);
+        let view_h = clip_bottom - clip_top;
+        unsafe { self.dc.PopAxisAlignedClip(); }
+        self.draw_scrollbar_thumb(clip_top, view_h, (total_bottom - clip_top).max(view_h), theme);
     }
 
     fn render_ai_quota_widget_tab(
@@ -7816,9 +8648,9 @@ impl SettingsWindow {
 
         let mut tab_x = cx;
         for (filter_idx, label) in [
-            (0u8, format!("全部 {}", all_cnt)),
-            (1u8, format!("今日 {}", today_cnt)),
-            (2u8, format!("近期 {}", recent_cnt)),
+            (0u8, if crate::i18n::is_english() { format!("All {}", all_cnt) } else { format!("全部 {}", all_cnt) }),
+            (1u8, if crate::i18n::is_english() { format!("Today {}", today_cnt) } else { format!("今日 {}", today_cnt) }),
+            (2u8, if crate::i18n::is_english() { format!("Upcoming {}", recent_cnt) } else { format!("近期 {}", recent_cnt) }),
         ] {
             let tw = (label.chars().count() as f32 * 8.5 + 18.0).clamp(62.0, 108.0);
             let tr = Rect { x: tab_x, y, w: tw, h: 24.0 };
@@ -8215,6 +9047,7 @@ impl SettingsWindow {
 
     fn dropdown_width(&self, kind: DropdownKind, max_w: f32) -> f32 {
         let est = |s: &str| -> f32 {
+            let s = crate::i18n::tr(s);
             s.chars().map(|c| {
                 if !c.is_ascii() { 13.6 }
                 else if matches!(c, ' ' | '.' | ':' | '-' | 'i' | 'l' | 'I' | '1' | '/') { 4.8 }
@@ -8236,6 +9069,7 @@ impl SettingsWindow {
                 for (_, lbl) in &self.gpu_choices { best = best.max(est(lbl)); }
                 best = best.max(est(crate::widgets::GPU_AUTO_LABEL));
             }
+            DropdownKind::GameProcessPicker => best = est("选择窗口"),
             DropdownKind::UiFont => {
                 best = est("系统默认");
                 for lbl in self.font_choices.iter().take(40) { best = best.max(est(lbl)); }
@@ -8268,8 +9102,8 @@ impl SettingsWindow {
             &self.fmt_row_title, &self.fmt_row_sub, dd_w + right_pad + 8.0,
         );
         let dd = Rect { x: row.x + row.w - right_pad - dd_w, y: row.y + (row.h - 26.0) * 0.5, w: dd_w, h: 26.0 };
-        if clip.is_none_or(|(t, b)| dd.y + dd.h > t && dd.y < b) {
-            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: dd });
+        if let Some(cr) = clip.map_or(Some(dd), |(t, b)| clip_rect_y(dd, t, b)) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: cr });
         }
         draw_dropdown(
             &self.dc, &mut self.svg, dd, label,
@@ -8283,8 +9117,8 @@ impl SettingsWindow {
     }
 
     fn draw_inline_dropdown(&mut self, rect: Rect, kind: DropdownKind, label: &str, clip: Option<(f32, f32)>, theme: &Theme) {
-        if clip.is_none_or(|(t, b)| rect.y + rect.h > t && rect.y < b) {
-            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect });
+        if let Some(cr) = clip.map_or(Some(rect), |(t, b)| clip_rect_y(rect, t, b)) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: cr });
         }
         draw_dropdown(
             &self.dc, &mut self.svg, rect, label,
@@ -8304,8 +9138,8 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_style_tile(&mut self, tr: Rect, id: ControlId, title: &str, sub: &str, selected: bool, clip: Option<(f32, f32)>, theme: &Theme) {
-        if clip.is_none_or(|(t, b)| tr.y + tr.h > t && tr.y < b) {
-            self.zones.push(HitZone { id, rect: tr });
+        if let Some(cr) = clip.map_or(Some(tr), |(t, b)| clip_rect_y(tr, t, b)) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         let bg = if selected { theme.active_bg } else if self.hovered == Some(id) { theme.hover_bg } else { theme.pill_bg };
         fill_rr(&self.dc, tr, 6.0, bg);
@@ -8335,18 +9169,9 @@ impl SettingsWindow {
             h: 22.0,
         };
         let id = ControlId::ResetParam(field);
-        let top = rb.y.max(clip_top);
-        let bottom = (rb.y + rb.h).min(SETTINGS_H_DIP);
-        if bottom > top + 1.0 {
-            self.zones.push(HitZone {
-                id,
-                rect: Rect {
-                    x: rb.x,
-                    y: top,
-                    w: rb.w,
-                    h: bottom - top,
-                },
-            });
+        let clip_bottom = if clip_top > 0.0 { SETTINGS_H_DIP - 10.0 } else { SETTINGS_H_DIP };
+        if let Some(cr) = clip_rect_y(rb, clip_top, clip_bottom) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         draw_reset_icon_btn(
             &self.dc,
@@ -8365,10 +9190,41 @@ impl SettingsWindow {
         };
         fill_rr(&self.dc, Rect { x, y, w, h: 1.0 }, 0.0, line);
     }
+    fn try_preview_alarm_sound(&mut self, cfg: &AppConfig) {
+        if !cfg.clock_alarm_sound { return; }
+        if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+            if cfg.clock_alarm_custom_path.is_empty() {
+                self.alarm_audio_pick_status = "请先选择本地音频文件".to_string();
+                crate::alarm_audio::stop_preview_sound();
+                return;
+            }
+            if !std::path::Path::new(&cfg.clock_alarm_custom_path).is_file() {
+                self.alarm_audio_pick_status = "所选音频文件不存在".to_string();
+                crate::alarm_audio::stop_preview_sound();
+                return;
+            }
+        }
+        self.alarm_audio_pick_status.clear();
+        crate::alarm_audio::play_alarm_sound(
+            cfg.clock_alarm_ringtone,
+            &cfg.clock_alarm_custom_path,
+            cfg.clock_alarm_volume_percent,
+            false,
+        );
+    }
+}
+
+#[inline]
+fn clip_rect_y(r: Rect, clip_top: f32, clip_bottom: f32) -> Option<Rect> {
+    let top = r.y.max(clip_top);
+    let bottom = (r.y + r.h).min(clip_bottom);
+    (bottom > top + 1.0).then_some(Rect { x: r.x, y: top, w: r.w, h: bottom - top })
 }
 
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
+        crate::alarm_audio::stop_preview_sound();
+        crate::alarm_audio::cancel_audio_picker();
         self.svg.clear();
         unsafe {
             let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID);
@@ -8471,6 +9327,15 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = (r * MAX_SPRING_BOUNCE as f32).round() as u32;
             if cfg.spring_bounce != v {
                 cfg.spring_bounce = v;
+                return true;
+            }
+        }
+        ControlId::SliderClockAlarmVolume => {
+            let span = (crate::alarm_audio::ALARM_VOLUME_MAX
+                - crate::alarm_audio::ALARM_VOLUME_MIN) as f32;
+            let v = (crate::alarm_audio::ALARM_VOLUME_MIN as f32 + r * span).round() as u32;
+            if cfg.clock_alarm_volume_percent != v {
+                cfg.clock_alarm_volume_percent = v;
                 return true;
             }
         }
@@ -8577,6 +9442,36 @@ fn format_lyric_offset(secs: f32) -> String {
         format!("+{:.1}s", secs)
     } else {
         format!("{:.1}s", secs)
+    }
+}
+
+fn resolve_dynamic_choice_label(
+    choices: &[(String, String)],
+    selected_id: &str,
+    auto_label: &'static str,
+    missing_label: &'static str,
+) -> (Cow<'static, str>, bool) {
+    if selected_id.is_empty() {
+        return (Cow::Borrowed(auto_label), false);
+    }
+    if let Some((_, label)) = choices
+        .iter()
+        .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(selected_id))
+    {
+        (Cow::Owned(label.clone()), false)
+    } else {
+        (Cow::Borrowed(missing_label), true)
+    }
+}
+
+fn dynamic_choice_selected_index(choices: &[(String, String)], selected_id: &str) -> usize {
+    if selected_id.is_empty() {
+        0
+    } else {
+        choices
+            .iter()
+            .position(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(selected_id))
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -8735,6 +9630,10 @@ mod tests {
         assert!(cfg.liquid_glass_magnify_enabled);
         assert_eq!(cfg.liquid_glass_magnify_scale, 1.12);
         assert!(apply_slider_ratio(ControlId::SliderLiquidGlassMagnify, 0.5, &mut cfg));
+        assert!(apply_slider_ratio(ControlId::SliderClockAlarmVolume, 0.0, &mut cfg));
+        assert_eq!(cfg.clock_alarm_volume_percent, crate::alarm_audio::ALARM_VOLUME_MIN);
+        assert!(apply_slider_ratio(ControlId::SliderClockAlarmVolume, 1.0, &mut cfg));
+        assert_eq!(cfg.clock_alarm_volume_percent, crate::alarm_audio::ALARM_VOLUME_MAX);
         assert_eq!(cfg.liquid_glass_magnify_scale, 1.25);
         cfg.liquid_glass_magnify_enabled = false;
         assert!(ResetField::LiquidGlassMagnify.reset(&mut cfg));
@@ -8792,9 +9691,15 @@ mod tests {
             ControlId::ToggleClockWidget,
             ControlId::ToggleAiQuotaWidget,
             ControlId::ToggleClockAlarmSound,
+            ControlId::BtnClockAlarmPreview,
+            ControlId::BtnClockAlarmPickFile,
+            ControlId::SliderClockAlarmVolume,
+            ControlId::Dropdown(DropdownKind::ClockAlarmRingtone),
+            ControlId::BtnClockCityToggle("tokyo"),
             ControlId::ToggleClockPomoAutoNext,
             ControlId::ToggleStartAtSignIn,
-            ControlId::ToggleHideInFullscreen,
+            ControlId::Dropdown(DropdownKind::FullscreenBehavior),
+            ControlId::Dropdown(DropdownKind::GameProcessPicker),
             ControlId::ToggleHideFromCapture,
             ControlId::ToggleCalendarWidget,
             ControlId::Dropdown(DropdownKind::ClockStyle),
@@ -8809,5 +9714,27 @@ mod tests {
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SidebarGrip(FeatureItem::Widget(WidgetKind::Clock))), false, false), 2);
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SearchInput), false, false), 3);
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::InputWeather(WeatherInputField::CityQuery)), false, false), 3);
+    }
+
+    #[test]
+    fn dynamic_choice_selected_index_handles_default_match_and_missing() {
+        let choices = vec![
+            (String::new(), "自动".to_string()),
+            ("10de:28e0:10000001:01#0".to_string(), "RTX 4060".to_string()),
+            ("8086:46a6:10000001:01#0".to_string(), "Iris Xe".to_string()),
+        ];
+        assert_eq!(dynamic_choice_selected_index(&choices, ""), 0);
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "10DE:28E0:10000001:01#0"),
+            1
+        );
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "8086:46a6:10000001:01#0"),
+            2
+        );
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "missing:id"),
+            usize::MAX
+        );
     }
 }

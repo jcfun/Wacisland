@@ -11,11 +11,8 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "性能模式",
         "降低刷新率并关闭复杂特效，更省电省资源",
     ),
-    (
-        SettingsTab::General,
-        "全屏时隐藏",
-        "全屏看视频或玩游戏时自动隐藏，退出后恢复",
-    ),
+    (SettingsTab::General, "全屏时隐藏", "不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏"),
+    (SettingsTab::General, "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"),
     (
         SettingsTab::General,
         "截图时隐藏",
@@ -23,8 +20,8 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
-        "剪贴板点击自动粘贴",
-        "点击剪贴板记录后自动粘贴到当前输入框",
+        "界面语言",
+        "自定义灵动岛与设置窗口的显示语言",
     ),
     (
         SettingsTab::General,
@@ -177,6 +174,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::Media,
+        "媒体播放时隐藏小组件",
+        "播放媒体时自动收起灵动岛小组件，可勾选保留项",
+    ),
+    (
+        SettingsTab::Media,
         "自动隐藏操作",
         "没有播放媒体时显示待机内容",
     ),
@@ -250,10 +252,21 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "变形回弹幅度",
         "数值越大，到位后的弹性回弹越明显",
     ),
+    (
+        SettingsTab::Layout,
+        "显示 / 隐藏灵动岛",
+        "全局快捷键一键隐藏或恢复显示灵动岛",
+    ),
+    (
+        SettingsTab::Layout,
+        "展开 / 收起灵动岛",
+        "全局快捷键一键呼出展开卡片或收起胶囊",
+    ),
     (SettingsTab::About, "源码仓库", "Ryenryen"),
     (SettingsTab::About, "个人主页", "打开作者主页"),
     (SettingsTab::About, "个人博客", "打开作者博客"),
     (SettingsTab::About, "打开配置目录", "查看配置文件"),
+    (SettingsTab::About, "配置导出与导入", "导出或导入 wacisland.json，便于备份与分享配置"),
     (SettingsTab::About, "打开运行日志", "查看程序日志"),
     (SettingsTab::About, "恢复默认设置", ""),
     (
@@ -365,6 +378,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::WidgetClipboard,
+        "剪贴板点击自动粘贴",
+        "点击剪贴板记录后自动粘贴到当前输入框",
+    ),
+    (
+        SettingsTab::WidgetClipboard,
         "历史保留条数",
         "超出条数后自动清理最早的未固定记录",
     ),
@@ -430,6 +448,26 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::WidgetClock,
+        "闹钟铃声",
+        "内置 7 款高响度铃声，也可选用本地自定义音频",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "自定义本地音频",
+        "支持 WAV / MP3 / M4A / AAC / FLAC / WMA / OGG",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "闹钟音量",
+        "独立调整闹钟与倒计时铃声响度，松手自动试听",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "世界时钟城市",
+        "搜索并管理 150+ 全球主流城市与默认显示",
+    ),
+    (
+        SettingsTab::WidgetClock,
         "番茄钟专注时长",
         "设置每轮专注倒计时的分钟数",
     ),
@@ -486,9 +524,10 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
-    use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
+    use crate::config::{FullscreenBehavior, GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
     use crate::weather::WeatherProvider;
     match (tab, title) {
+        (SettingsTab::General, "游戏进程名单") => cfg.fullscreen_behavior == FullscreenBehavior::GameMode,
         (SettingsTab::General, "通知提示音" | "流光边框特效") => cfg.toast_enabled,
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
@@ -539,6 +578,10 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetCalendar, "开启日历日程") => true,
         (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
         (SettingsTab::WidgetClock, "开启时钟计时") => true,
+        (
+            SettingsTab::WidgetClock,
+            "闹钟铃声" | "自定义本地音频" | "闹钟音量",
+        ) => cfg.clock_widget_enabled && cfg.clock_alarm_sound,
         (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
         (SettingsTab::WidgetAiQuota, "开启 Agent 监控") => true,
         (SettingsTab::WidgetAiQuota, _) => cfg.ai_quota_widget_enabled,
@@ -560,7 +603,9 @@ pub(super) fn normalize(text: &str) -> String {
 }
 
 pub(super) fn matches(query: &str, title: &str, description: &str) -> bool {
-    let text = format!("{title} {description}").to_lowercase();
+    let tr_title = crate::i18n::tr_uncached(title);
+    let tr_desc = crate::i18n::tr_uncached(description);
+    let text = format!("{title} {description} {tr_title} {tr_desc}").to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }
 
@@ -691,5 +736,10 @@ mod visibility_tests {
         cfg.weather_widget_enabled = false;
         assert!(visible(&cfg, SettingsTab::WidgetWeather, "开启天气显示"));
         cfg.weather_widget_enabled = true;
+        assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
+        cfg.fullscreen_behavior = crate::config::FullscreenBehavior::Off;
+        assert!(visible(&cfg, SettingsTab::General, "全屏时隐藏") && !visible(&cfg, SettingsTab::General, "游戏进程名单"));
+        cfg.fullscreen_behavior = crate::config::FullscreenBehavior::GameMode;
+        assert!(visible(&cfg, SettingsTab::General, "游戏进程名单"));
     }
 }

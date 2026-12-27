@@ -241,6 +241,32 @@ pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
     (WAVE_INCOMING_LEAD_SECS + in_spread + 0.45).max(out_spread + 0.24)
 }
 
+const WAVE_SCALE_INCOMING_LEAD_SECS: f32 = 0.055;
+const WAVE_SCALE_IN_PER_CHAR_SECS: f32 = 0.032;
+const WAVE_SCALE_IN_MAX_SPREAD_SECS: f32 = 0.28;
+const WAVE_SCALE_SLIDE_IN_DIST: f32 = 11.5;
+const WAVE_SCALE_SLIDE_OUT_DIST: f32 = 10.5;
+const WAVE_SCALE_START: f32 = 0.36;
+
+pub fn wave_scale_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
+    let out_spread = if out_chars > 1 {
+        wave_stagger_secs(out_chars, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS)
+            * (out_chars - 1) as f32
+    } else {
+        0.0
+    };
+    let in_spread = if in_chars > 1 {
+        wave_stagger_secs(
+            in_chars,
+            WAVE_SCALE_IN_MAX_SPREAD_SECS,
+            WAVE_SCALE_IN_PER_CHAR_SECS,
+        ) * (in_chars - 1) as f32
+    } else {
+        0.0
+    };
+    (WAVE_SCALE_INCOMING_LEAD_SECS + in_spread + 0.56).max(out_spread + 0.24)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaveBlurPass {
     All,
@@ -296,6 +322,38 @@ fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32)
     let alpha = smoothstep(0.0, 0.13, u);
     let blur_w = 1.0 - smoothstep(0.07, 0.24, u);
     (dy, alpha, blur_w)
+}
+
+fn wave_char_scale_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
+    let stagger = wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS);
+    let u = (elapsed - idx as f32 * stagger).max(0.0);
+    if u <= 0.0 {
+        return (0.0, 1.0, 1.0);
+    }
+    let p = clamp01(u / 0.20);
+    let curve = p * p * (3.0 - 2.0 * p);
+    let dy = -WAVE_SCALE_SLIDE_OUT_DIST * curve;
+    let scale = lerp(1.0, 0.72, curve);
+    let alpha = 1.0 - smoothstep(0.02, 0.19, u);
+    (dy, scale, alpha)
+}
+
+fn wave_char_scale_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
+    let stagger = wave_stagger_secs(
+        count,
+        WAVE_SCALE_IN_MAX_SPREAD_SECS,
+        WAVE_SCALE_IN_PER_CHAR_SECS,
+    );
+    let u = elapsed - (WAVE_SCALE_INCOMING_LEAD_SECS + idx as f32 * stagger);
+    if u <= 0.0 {
+        return (WAVE_SCALE_SLIDE_IN_DIST, WAVE_SCALE_START, 0.0);
+    }
+    let dy_spring = eval_unit_spring(u, 290.0, 0.22);
+    let scale_spring = eval_unit_spring(u, 255.0, 0.28);
+    let dy = WAVE_SCALE_SLIDE_IN_DIST * (1.0 - dy_spring);
+    let scale = (WAVE_SCALE_START + (1.0 - WAVE_SCALE_START) * scale_spring).max(0.05);
+    let alpha = smoothstep(0.0, 0.11, u);
+    (dy, scale, alpha)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +440,7 @@ fn lyric_transition_kinematics(
         LyricTransition::Slide
         | LyricTransition::SlideWave
         | LyricTransition::SlideWaveBlur
+        | LyricTransition::SlideWaveScale
         | LyricTransition::LineCarousel => (
             1.0 - smoothstep(0.0, 0.22, t),
             smoothstep(0.05, 0.26, t),
@@ -430,6 +489,7 @@ pub enum HitTarget {
     BtnPrev,
     BtnPlayPause,
     BtnNext,
+    BtnAudioOutput,
     BtnSettings,
     ProgressBar,
     PrevSession,
@@ -489,6 +549,7 @@ pub struct IslandLayout {
     pub btn_prev: Rect,
     pub btn_play: Rect,
     pub btn_next: Rect,
+    pub btn_audio_output: Rect,
     pub btn_settings: Rect,
     pub progress_hit: Rect,
     pub progress_bar: Rect,
@@ -527,6 +588,7 @@ impl IslandLayout {
         self.btn_prev = button(transport_x);
         self.btn_play = button(transport_x + SIDE_BUTTON_W);
         self.btn_next = button(transport_x + 2.0 * SIDE_BUTTON_W);
+        self.btn_audio_output = Rect::default();
 
         let has_timeline = media.has_timeline();
         let (left_label, right_label) = if has_timeline {
@@ -1080,6 +1142,41 @@ mod tests {
     }
 
     #[test]
+    fn wave_scale_pop_grows_from_below_with_elastic_bounce_and_settles() {
+        use super::{
+            wave_char_scale_incoming, wave_char_scale_outgoing,
+            wave_scale_transition_duration_secs,
+        };
+        let n = 8;
+        // Before lead time: starts small, below baseline, invisible
+        let (dy_pre, sc_pre, a_pre) = wave_char_scale_incoming(0.02, 0, n);
+        assert!(dy_pre > 10.0);
+        assert!(sc_pre < 0.40);
+        assert_eq!(a_pre, 0.0);
+
+        // Staggered left-to-right: char 0 leads char 7
+        let (dy0, sc0, a0) = wave_char_scale_incoming(0.16, 0, n);
+        let (dy7, sc7, a7) = wave_char_scale_incoming(0.16, 7, n);
+        assert!(sc0 > sc7 && a0 > a7 && dy0 < dy7);
+
+        // Elastic overshoot > 1.0 during bounce peak, then settles cleanly to (0, 1, 1)
+        let peak_scale = (0..40)
+            .map(|k| wave_char_scale_incoming(0.055 + k as f32 * 0.01, 0, n).1)
+            .fold(0.0f32, f32::max);
+        assert!(peak_scale > 1.01 && peak_scale < 1.12);
+
+        let dur = wave_scale_transition_duration_secs(n, n);
+        let (dy_end, sc_end, a_end) = wave_char_scale_incoming(dur, n - 1, n);
+        assert!(dy_end.abs() < 0.08);
+        assert!((sc_end - 1.0).abs() < 0.01);
+        assert!((a_end - 1.0).abs() < 0.005);
+
+        // Outgoing shrinks slightly while sliding upward
+        let (ody, osc, oa) = wave_char_scale_outgoing(0.12, 0, n);
+        assert!(ody < -2.0 && osc < 0.95 && oa < 0.8);
+    }
+
+    #[test]
     fn wave_slide_staggers_characters_in_a_continuous_spring_ribbon() {
         use super::{wave_char_incoming, wave_char_outgoing, wave_transition_duration_secs};
         let n = 10;
@@ -1396,6 +1493,17 @@ impl IslandRenderer {
         self.release_transient_blur_surfaces();
     }
 
+    pub fn step_weather_vfx(&self, w: &crate::weather::WeatherData, dt: f32) -> (
+        crate::weather_vfx::WeatherScene, crate::weather_vfx::WeatherScene, f32,
+        crate::weather_vfx::WeatherSurfaceState, crate::weather_vfx::WeatherEnv,
+    ) {
+        self.widget_renderer.step_weather_vfx(w, dt)
+    }
+    pub fn weather_vfx_needs_high_fps(&self, w: &crate::weather::WeatherData) -> bool {
+        self.widget_renderer.weather_vfx_needs_high_fps(w)
+    }
+    pub fn reset_weather_vfx_transition(&self) { self.widget_renderer.reset_weather_vfx_transition(); }
+
     fn measure_text_width_with_format(
         gpu: &GpuContext,
         fmt: &IDWriteTextFormat,
@@ -1505,7 +1613,8 @@ impl IslandRenderer {
             NoticeKind::NetworkConnected|NoticeKind::NetworkDisconnected=>200.0,
         };
         if matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness) { return minimum; }
-        (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text)+48.0).clamp(minimum,440.0)
+        let notice_text = crate::i18n::tr(&notice.text);
+        (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice_text)+48.0).clamp(minimum,440.0)
     }
 
     fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect, gpu:&GpuContext) {
@@ -1513,18 +1622,11 @@ impl IslandRenderer {
         let tone = if dark { 0.96 } else { 0.10 };
         let cy = pill.y + pill.h * 0.5;
         let is_meter = matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness);
-        if self.notice_text != notice.text {
-            self.notice_text.clone_from(&notice.text);
-            self.notice_text_width=Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text);
-        }
-        let desired = if is_meter { 220.0 } else { self.notice_text_width + 24.0 };
-        let width = desired.min((pill.w-16.0).max(32.0));
-        let pill = Rect { x: pill.x+(pill.w-width-16.0)*0.5,w:width+16.0,..pill };
-        self.svg.draw(dc, notice.icon(), pill.x + 16.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
-        unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
         if is_meter {
-            let x = pill.x + 34.0;
-            let w = (pill.w - 92.0).max(4.0);
+            let icon_x = pill.x + 18.0;
+            self.svg.draw(dc, notice.icon(), icon_x, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+            let x = pill.x + 36.0;
+            let w = (pill.w - 94.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
             unsafe {
                 self.solid_brush.SetColor(&rgba(tone, tone, tone, if dark { 0.20 } else { 0.14 }));
@@ -1534,12 +1636,22 @@ impl IslandRenderer {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
                     dc.FillRoundedRectangle(&rect((w * amount).max(2.0)), &self.solid_brush);
                 }
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
             }
-            unsafe { self.solid_brush.SetColor(&rgba(tone,tone,tone,0.96)); }
-            draw_text(dc,&format!("{}%",notice.percent),&self.fmt_toast_app,Rect{x:pill.x+pill.w-50.0,y:pill.y-0.3,w:38.0,h:pill.h}.d2d(),&self.solid_brush);
+            draw_text(dc, &format!("{}%", notice.percent), &self.fmt_toast_app, Rect { x: pill.x + pill.w - 50.0, y: pill.y - 0.3, w: 38.0, h: pill.h }.d2d(), &self.solid_brush);
         } else {
-            draw_text(dc, &notice.text, &self.fmt_compact_lyric_leading,
-                Rect { x: pill.x + 32.0, y: pill.y - 0.3, w: (pill.w - 40.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
+            let notice_text = crate::i18n::tr(&notice.text);
+            if self.notice_text != notice_text.as_ref() {
+                self.notice_text.clear();
+                self.notice_text.push_str(&notice_text);
+                self.notice_text_width = Self::measure_text_width_with_format(gpu, &self.fmt_compact_lyric_leading, &notice_text);
+            }
+            let content_w = (self.notice_text_width + 24.0).min((pill.w - 24.0).max(24.0));
+            let content_x = pill.x + (pill.w - content_w) * 0.5;
+            self.svg.draw(dc, notice.icon(), content_x + 8.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+            unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
+            draw_text(dc, &notice_text, &self.fmt_compact_lyric_leading,
+                Rect { x: content_x + 24.0, y: pill.y - 0.3, w: (content_w - 24.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
         }
     }
 
@@ -1712,9 +1824,10 @@ impl IslandRenderer {
         let label_x = badge_cx + badge_r + 7.5;
         let label_w = (pct_x - label_x - 2.0).max(20.0);
         unsafe { self.solid_brush.SetColor(&primary); }
+        let power_label = crate::i18n::tr(banner.kind.label_zh());
         draw_text(
             dc,
-            banner.kind.label_zh(),
+            &power_label,
             &self.fmt_compact_lyric_leading,
             Rect {
                 x: label_x,
@@ -2179,6 +2292,8 @@ impl IslandRenderer {
     }
 
     pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &str) -> f32 {
+        let text = crate::i18n::tr(text);
+        let text = text.as_ref();
         if text.is_empty() {
             return 0.0;
         }
@@ -2216,6 +2331,9 @@ impl IslandRenderer {
         headline: &str,
         subline: &str,
     ) -> f32 {
+        let headline = crate::i18n::tr(headline);
+        let subline = crate::i18n::tr(subline);
+        let (headline, subline) = (headline.as_ref(), subline.as_ref());
         if self.cached_xiaoyu_exp_headline == headline
             && self.cached_xiaoyu_exp_subline == subline
         {
@@ -2294,6 +2412,7 @@ impl IslandRenderer {
                 (layout.btn_play, HitTarget::BtnPlayPause),
                 (layout.btn_prev, HitTarget::BtnPrev),
                 (layout.btn_next, HitTarget::BtnNext),
+                (layout.btn_audio_output, HitTarget::BtnAudioOutput),
                 (layout.progress_hit, HitTarget::ProgressBar),
                 (layout.btn_page_prev, HitTarget::PrevSession),
                 (layout.btn_page_next, HitTarget::NextSession),
@@ -2399,6 +2518,19 @@ impl IslandRenderer {
         self.widget_renderer.release_file_relay_icons();
     }
 
+    pub fn battery_marquee_needed(&self) -> bool {
+        self.widget_renderer.battery_marquee_needed()
+    }
+
+    pub fn battery_max_scroll(&self) -> usize {
+        self.widget_renderer.battery_max_scroll()
+    }
+
+    pub fn sync_battery_card_marquee(&self, on_card: bool, motion_enabled: bool) {
+        self.widget_renderer
+            .sync_battery_card_marquee(on_card, motion_enabled);
+    }
+
     pub fn expire_blur_surface(&mut self) {
         if (self.offscreen_content.is_some() || self.blur_effect.is_some())
             && self.morph_blur_last_used_at.elapsed().as_millis() >= 1500
@@ -2418,6 +2550,7 @@ impl IslandRenderer {
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
         self.release_xiaoyu_resources();
+        self.widget_renderer.sync_battery_card_marquee(false, false);
         self.wave_out_cache = CachedWaveLayout::default();
         self.wave_in_cache = CachedWaveLayout::default();
         self.cached_clip_geo = None;
@@ -2469,6 +2602,7 @@ impl IslandRenderer {
         clock_tab: crate::clock::ClockTab,
         clock_scroll: usize,
         clock_city_picker: bool,
+        clock_city_region: crate::clock::WorldRegion,
         clock_alarm_editor: Option<&crate::widgets::ClockAlarmEditor>,
         file_relay_scroll: usize,
         weather_vfx_time: f32,
@@ -2485,10 +2619,13 @@ impl IslandRenderer {
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
         xiaoyu: Option<&XiaoyuFrame>,
+        audio_output_hint: Option<&str>,
         idle_expanded_width: f32,
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
         liquid_glass_prepass: bool,
+        motion_enabled: bool,
+        weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -2534,6 +2671,7 @@ impl IslandRenderer {
             self.layout.btn_play = Rect::default();
             self.layout.btn_prev = Rect::default();
             self.layout.btn_next = Rect::default();
+            self.layout.btn_audio_output = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
         } else if media.has_session {
@@ -2579,6 +2717,13 @@ impl IslandRenderer {
                 w: 32.0,
                 h: 32.0,
             };
+            let audio_cx = (cx + 106.0).min(pill.x + pill.w - 34.0);
+            self.layout.btn_audio_output = Rect {
+                x: audio_cx - 14.0,
+                y: cy - 14.0,
+                w: 28.0,
+                h: 28.0,
+            };
         } else {
             let right_inset = if !side_mode && show_page_next { 46.0 } else { 40.0 };
             self.layout.btn_settings = Rect {
@@ -2590,6 +2735,7 @@ impl IslandRenderer {
             self.layout.btn_play = Rect::default();
             self.layout.btn_prev = Rect::default();
             self.layout.btn_next = Rect::default();
+            self.layout.btn_audio_output = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
         }
@@ -2675,7 +2821,7 @@ impl IslandRenderer {
             };
         let combined_blur_pulse = media_track_blur.max(page_blur_pulse);
         let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
-        let metadata = media.artist_or_album();
+        let metadata = audio_output_hint.unwrap_or_else(|| media.artist_or_album());
         let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
             Rect { x: pill.x + page_slide_x, ..pill }
         } else {
@@ -2819,7 +2965,9 @@ impl IslandRenderer {
         let side_lyric_lane = side_header.as_ref().map(|header| header.lyric);
         let is_wave_mode = matches!(
             lyrics.transition_mode,
-            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+            LyricTransition::SlideWave
+                | LyricTransition::SlideWaveBlur
+                | LyricTransition::SlideWaveScale
         );
         if has_lyric && lyric_alpha > 0.01 {
             if lyrics.transitioning && is_wave_mode {
@@ -3010,8 +3158,9 @@ impl IslandRenderer {
         if toast.is_none() && !media.has_session && xiaoyu_compact_text_alpha > 0.01 {
             if let Some(xy) = xiaoyu {
                 if let Some(greeting) = xy.greeting {
+                    let greeting = crate::i18n::tr(greeting);
                     self.xiaoyu_wave_cache
-                        .sync(gpu, &self.fmt_compact_lyric_leading, greeting);
+                        .sync(gpu, &self.fmt_compact_lyric_leading, &greeting);
                     let is_wave_anim = matches!(
                         xy.chat_wave,
                         XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting
@@ -3052,7 +3201,7 @@ impl IslandRenderer {
                                 if self.render_lyric_wave_to_offscreen(
                                     dc,
                                     &bmp,
-                                    LyricContent::Text(greeting),
+                                    LyricContent::Text(&greeting),
                                     &self.xiaoyu_wave_cache,
                                     is_outgoing,
                                     xy.chat_wave_elapsed,
@@ -3090,7 +3239,7 @@ impl IslandRenderer {
             show_widgets && widget_alpha > 0.01,
         );
 
-        let paint_content = |renderer: &mut Self| {
+        let paint_content = |renderer: &mut Self, skip_weather_sky_backdrop: bool| {
             if let Some(banner) = power_banner {
                 match banner {
                     Banner::Power(power) => {
@@ -3237,8 +3386,11 @@ impl IslandRenderer {
                         wkind,
                         widget_snapshot,
                         slide_pill,
+                        corner_r,
                         panel_opacity,
                         weather_vfx_time,
+                        skip_weather_sky_backdrop,
+                        motion_enabled,
                         clip_filter,
                         clip_cat_slider_pos,
                         clip_cat_slider_alpha,
@@ -3256,6 +3408,7 @@ impl IslandRenderer {
                         clock_tab,
                         clock_scroll,
                         clock_city_picker,
+                        clock_city_region,
                         clock_alarm_editor,
                         match hover_target {
                             HitTarget::Clock(ch) => ch,
@@ -3310,6 +3463,47 @@ impl IslandRenderer {
         };
 
         unsafe {
+            let padding = 2.0 * 96.0 / self.dpi;
+            let ob = self.layout.outline_bounds();
+            let fill = D2D_RECT_F { left: ob.x - padding, top: ob.y - padding, right: ob.x + ob.w + padding, bottom: ob.y + ob.h + padding };
+            let eff_mat = effective_material(cfg.material, acrylic_available);
+            let has_shell_media = media.has_session && !suppress_base_for_widget && toast.is_none() && power_banner.is_none();
+            let cover_ctr = side_header.as_ref().map(|h| D2D_POINT_2F { x: h.art.x + h.art.w * 0.5, y: h.art.y + h.art.h * 0.5 });
+            let clip_geo: Option<ID2D1Geometry> = if !compositor_clips_pill {
+                let key = (pill.x.to_bits(), pill.y.to_bits(), pill.w.to_bits(), pill.h.to_bits(), corner_r.to_bits());
+                if side_mode {
+                    side_geometry.cloned()
+                } else {
+                    if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
+                        self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
+                        self.cached_clip_key = key;
+                    }
+                    self.cached_clip_geo.clone().map(Into::into)
+                }
+            } else { None };
+
+            // 雙層天氣 GPU 背景：Pass 1 畫底殼 → SetTarget(None) 執行零拷貝 GPU 背景(傳本體 pill 防滑動溢界) → Pass 2 不 Clear 畫前景；非天氣頁維持原單段
+            let (shell_already_drawn, skip_weather_sky_backdrop) = if let Some(bg_hook) = weather_bg_hook {
+                let shell_has_glow = has_shell_media && cfg.accent_from_cover && !cfg.performance_mode;
+                if !(liquid_glass_prepass && eff_mat == GlassMaterial::LiquidGlass && !shell_has_glow) {
+                    dc.SetTarget(main_target);
+                    dc.BeginDraw();
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+                    if !liquid_glass_prepass { dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); }
+                    let mut p1_clip = clip_geo.clone().map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
+                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                    if let Some(mut p) = p1_clip.take() { dc.PopLayer(); std::mem::ManuallyDrop::drop(&mut p.geometricMask); }
+                    let _ = dc.EndDraw(None, None);
+                } else {
+                    self.background_glow = None;
+                }
+                dc.SetTarget(None);
+                let drew_gpu_bg = bg_hook(pill);
+                dc.SetTarget(main_target);
+                (true, drew_gpu_bg)
+            } else { (false, false) };
+
             let mut blurred_source: Option<(ID2D1Bitmap1, f32, f32, f32, f32)> = None;
             if sigma > 0.0
                 && (power_banner.is_some() || media.has_session
@@ -3370,7 +3564,7 @@ impl IslandRenderer {
                         dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
                         let shift = Matrix3x2::translation(-origin_x, -origin_y);
                         dc.SetTransform(&shift);
-                        paint_content(self);
+                        paint_content(self, skip_weather_sky_backdrop);
                         dc.SetTransform(&Matrix3x2::identity());
                         if dc.EndDraw(None, None).is_ok() {
                             blurred_source =
@@ -3384,61 +3578,14 @@ impl IslandRenderer {
             dc.BeginDraw();
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-            if !liquid_glass_prepass {
+            if !shell_already_drawn && !liquid_glass_prepass {
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             }
 
-            let padding = 2.0 * 96.0 / self.dpi;
-            let outline_bounds = self.layout.outline_bounds();
-            let fill = D2D_RECT_F {
-                left: outline_bounds.x - padding,
-                top: outline_bounds.y - padding,
-                right: outline_bounds.x + outline_bounds.w + padding,
-                bottom: outline_bounds.y + outline_bounds.h + padding,
-            };
-            let mut clip = None;
-            if !compositor_clips_pill {
-                let key = (
-                    pill.x.to_bits(),
-                    pill.y.to_bits(),
-                    pill.w.to_bits(),
-                    pill.h.to_bits(),
-                    corner_r.to_bits(),
-                );
-                let geometry = if side_mode {
-                    side_geometry.cloned()
-                } else {
-                    if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
-                        self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
-                        self.cached_clip_key = key;
-                    }
-                    self.cached_clip_geo.clone().map(Into::into)
-                };
-                if let Some(geometry) = geometry {
-                    let params = geometry_clip(fill, geometry, 1.0);
-                    dc.PushLayer(&params, None);
-                    clip = Some(params);
-                }
+            let clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
+            if !shell_already_drawn {
+                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
             }
-
-            self.draw_pill_shell(
-                dc,
-                cfg,
-                effective_material(cfg.material, acrylic_available),
-                pill,
-                corner_r,
-                fill,
-                clip.is_some() || compositor_clips_pill,
-                liquid_glass_prepass,
-                media.has_session
-                    && !suppress_base_for_widget
-                    && toast.is_none()
-                    && power_banner.is_none(),
-                side_header.as_ref().map(|header| D2D_POINT_2F {
-                    x: header.art.x + header.art.w * 0.5,
-                    y: header.art.y + header.art.h * 0.5,
-                }),
-            );
 
             if page_opacity > 0.005 {
                 let pushed_opacity = page_opacity < 0.995;
@@ -3456,7 +3603,7 @@ impl IslandRenderer {
                     },
                 );
                 if !drew_blur {
-                    paint_content(self);
+                    paint_content(self, skip_weather_sky_backdrop);
                 }
                 if pushed_opacity {
                     dc.PopLayer();
@@ -3472,7 +3619,6 @@ impl IslandRenderer {
                 }
             }
 
-            let eff_mat = effective_material(cfg.material, acrylic_available);
             let (border_on, border_pct) = match eff_mat {
                 GlassMaterial::Acrylic => (cfg.acrylic_border, cfg.acrylic_border_opacity_percent),
                 GlassMaterial::Solid => (cfg.solid_border, cfg.solid_border_opacity_percent),
@@ -3773,9 +3919,10 @@ impl IslandRenderer {
                 } else {
                     WaveBlurPass::All
                 };
+                let greeting = crate::i18n::tr(greeting);
                 self.draw_lyric_wave_slot(
                     dc,
-                    LyricContent::Text(greeting),
+                    LyricContent::Text(&greeting),
                     &self.xiaoyu_wave_cache,
                     is_outgoing,
                     frame.chat_wave_elapsed,
@@ -3786,6 +3933,7 @@ impl IslandRenderer {
                     0.0,
                     pass,
                     None,
+                    false,
                 );
             }
         }
@@ -4020,6 +4168,7 @@ impl IslandRenderer {
                 countdown_remaining,
                 WaveBlurPass::BlurOnly,
                 karaoke_scan,
+                false,
             );
             dc.EndDraw(None, None).is_ok() && drew_any
         }
@@ -4040,6 +4189,7 @@ impl IslandRenderer {
         countdown_remaining: f32,
         pass: WaveBlurPass,
         karaoke_scan: Option<(usize, usize, f32)>,
+        scale_pop: bool,
     ) -> bool {
         if base_alpha <= 0.005 {
             return false;
@@ -4062,13 +4212,20 @@ impl IslandRenderer {
                     if let Some(ref line_layout) = cache.line_layout {
                         let mut settled_end = 0usize;
                         for (i, _) in cache.clusters.iter().enumerate() {
-                            let (dy, char_alpha, blur_w) = wave_char_incoming(elapsed, i, count);
+                            let (dy, char_scale, char_alpha, blur_w) = if scale_pop {
+                                let (dy, sc, a) = wave_char_scale_incoming(elapsed, i, count);
+                                (dy, sc, a, 0.0)
+                            } else {
+                                let (dy, a, bw) = wave_char_incoming(elapsed, i, count);
+                                (dy, 1.0, a, bw)
+                            };
                             let pass_w = match pass {
                                 WaveBlurPass::All => 1.0,
                                 WaveBlurPass::CrispOnly => 1.0 - blur_w,
                                 WaveBlurPass::BlurOnly => blur_w,
                             };
                             if dy.abs() < 0.04
+                                && (char_scale - 1.0).abs() < 0.004
                                 && (char_alpha - 1.0).abs() < 0.005
                                 && (pass_w - 1.0).abs() < 0.005
                             {
@@ -4149,14 +4306,27 @@ impl IslandRenderer {
                     }
                 }
 
+                let mut prev_transform = Matrix3x2::identity();
+                let mut has_prev_transform = false;
+                let mut transform_dirty = false;
                 for (i, cluster) in cache.clusters.iter().enumerate().skip(loop_start) {
                     if cluster.is_whitespace {
                         continue;
                     }
-                    let (dy, char_alpha, blur_w) = if is_outgoing {
-                        wave_char_outgoing(elapsed, i, count)
+                    let (dy, char_scale, char_alpha, blur_w) = if scale_pop {
+                        let (dy, sc, a) = if is_outgoing {
+                            wave_char_scale_outgoing(elapsed, i, count)
+                        } else {
+                            wave_char_scale_incoming(elapsed, i, count)
+                        };
+                        (dy, sc, a, 0.0)
                     } else {
-                        wave_char_incoming(elapsed, i, count)
+                        let (dy, a, bw) = if is_outgoing {
+                            wave_char_outgoing(elapsed, i, count)
+                        } else {
+                            wave_char_incoming(elapsed, i, count)
+                        };
+                        (dy, 1.0, a, bw)
                     };
                     let pass_w = match pass {
                         WaveBlurPass::All => 1.0,
@@ -4166,6 +4336,34 @@ impl IslandRenderer {
                     let base_char_a = base_alpha * char_alpha * pass_w;
                     if base_char_a <= 0.006 {
                         continue;
+                    }
+                    if scale_pop && (char_scale - 1.0).abs() > 0.002 {
+                        if !has_prev_transform {
+                            unsafe {
+                                dc.GetTransform(&mut prev_transform);
+                            }
+                            has_prev_transform = true;
+                        }
+                        let pivot_x = start_x + cluster.x_offset + cluster.width * 0.5;
+                        let pivot_y = text_cy + dy + if is_outgoing { -1.5 } else { 2.5 };
+                        let s = char_scale;
+                        let tf = Matrix3x2 {
+                            M11: s,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: s,
+                            M31: pivot_x * (1.0 - s),
+                            M32: pivot_y * (1.0 - s),
+                        };
+                        unsafe {
+                            dc.SetTransform(&(tf * prev_transform));
+                        }
+                        transform_dirty = true;
+                    } else if transform_dirty {
+                        unsafe {
+                            dc.SetTransform(&prev_transform);
+                        }
+                        transform_dirty = false;
                     }
                     let char_origin = D2D_POINT_2F {
                         x: start_x + cluster.x_offset,
@@ -4242,6 +4440,11 @@ impl IslandRenderer {
                     }
                     drew_any = true;
                 }
+                if transform_dirty {
+                    unsafe {
+                        dc.SetTransform(&prev_transform);
+                    }
+                }
             }
             LyricContent::Countdown => {
                 let window = crate::lyrics::COUNTDOWN_WINDOW_SECS as f32;
@@ -4249,10 +4452,20 @@ impl IslandRenderer {
                 let spacing = 10.5_f32;
                 let base_r = 2.6_f32;
                 for i in 0..3 {
-                    let (dy, dot_wave_a, blur_w) = if is_outgoing {
-                        wave_char_outgoing(elapsed, i, 3)
+                    let (dy, pop_scale, dot_wave_a, blur_w) = if scale_pop {
+                        let (dy, sc, a) = if is_outgoing {
+                            wave_char_scale_outgoing(elapsed, i, 3)
+                        } else {
+                            wave_char_scale_incoming(elapsed, i, 3)
+                        };
+                        (dy, sc, a, 0.0)
                     } else {
-                        wave_char_incoming(elapsed, i, 3)
+                        let (dy, a, bw) = if is_outgoing {
+                            wave_char_outgoing(elapsed, i, 3)
+                        } else {
+                            wave_char_incoming(elapsed, i, 3)
+                        };
+                        (dy, 1.0, a, bw)
                     };
                     let pass_w = match pass {
                         WaveBlurPass::All => 1.0,
@@ -4276,7 +4489,7 @@ impl IslandRenderer {
                         continue;
                     }
                     let x = center_x + ((i as f32) - 1.0) * spacing;
-                    let r = base_r * scale;
+                    let r = base_r * scale * pop_scale;
                     unsafe {
                         self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
                         dc.FillEllipse(
@@ -4780,9 +4993,12 @@ impl IslandRenderer {
         if lyrics.transitioning
             && matches!(
                 lyrics.transition_mode,
-                LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+                LyricTransition::SlideWave
+                    | LyricTransition::SlideWaveBlur
+                    | LyricTransition::SlideWaveScale
             )
         {
+            let is_scale_pop = lyrics.transition_mode == LyricTransition::SlideWaveScale;
             if !lyrics.outgoing.is_empty() {
                 let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
                     && blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
@@ -4814,6 +5030,7 @@ impl IslandRenderer {
                     lyrics.countdown_remaining,
                     pass,
                     None,
+                    is_scale_pop,
                 );
             }
             if !lyrics.current.is_empty() {
@@ -4847,6 +5064,7 @@ impl IslandRenderer {
                     lyrics.countdown_remaining,
                     pass,
                     lyrics.karaoke_scan,
+                    is_scale_pop,
                 );
             }
         } else if lyrics.transitioning {
@@ -5143,17 +5361,18 @@ impl IslandRenderer {
 
         if !media.has_session {
             if let Some(xy) = xiaoyu {
-                let headline = xy
-                    .expanded_greeting
-                    .or(xy.greeting)
-                    .unwrap_or_else(|| xy.expression.expanded_title_zh());
+                let headline = crate::i18n::tr(
+                    xy.expanded_greeting
+                        .or(xy.greeting)
+                        .unwrap_or_else(|| xy.expression.expanded_title_zh()),
+                );
                 if side_mode {
                     unsafe {
                         self.solid_brush.SetColor(&fg_primary);
                     }
                     draw_text_no_snap(
                         dc,
-                        headline,
+                        &headline,
                         &self.fmt_compact_title,
                         D2D_RECT_F {
                             left: pill.x + 43.0,
@@ -5165,6 +5384,7 @@ impl IslandRenderer {
                     );
                 } else {
                     let subline = current_xiaoyu_subline(cfg.use_24h_time);
+                    let subline = crate::i18n::tr(&subline);
                     let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
                     let text_left = pill.x + 78.0;
                     let text_right = text_left + locked_lane_w;
@@ -5177,7 +5397,7 @@ impl IslandRenderer {
                             right: text_right,
                             bottom: mid_y + 1.0,
                         };
-                        draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
+                        draw_text(dc, &headline, &self.fmt_exp_title, r1, &self.solid_brush);
 
                         self.solid_brush.SetColor(&fg_secondary);
                         let r2 = D2D_RECT_F {
@@ -5211,7 +5431,7 @@ impl IslandRenderer {
                     };
                     draw_text(
                         dc,
-                        &format!("{} · 等待媒体播放", date_str),
+                        &format!("{} · {}", date_str, crate::i18n::tr("等待媒体播放")),
                         &self.fmt_idle_sub,
                         r2,
                         &self.solid_brush,
@@ -5472,6 +5692,28 @@ impl IslandRenderer {
             alpha,
             is_dark,
         );
+        if !side_mode && self.layout.btn_audio_output.w > 1.0 {
+            let r = shift(self.layout.btn_audio_output);
+            let hovered = hover == HitTarget::BtnAudioOutput;
+            let is_pressed = pressed == HitTarget::BtnAudioOutput;
+            let scale = if is_pressed {
+                0.91
+            } else if hovered {
+                1.06
+            } else {
+                1.0
+            };
+            let op = if hovered { 0.92 } else { 0.66 } * alpha;
+            self.svg.draw(
+                dc,
+                IconKind::AirPlayAudio,
+                r.x + r.w * 0.5,
+                r.y + r.h * 0.5,
+                20.5 * scale,
+                if is_dark { 0xF4F4F5 } else { 0x18181B },
+                op,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5641,14 +5883,31 @@ fn format_local_time_strings(
     use_24h: bool,
     style: crate::config::IdleTimeStyle,
 ) -> (String, String) {
-    let week = match day_of_week {
-        0 => "周日",
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        _ => "周六",
+    let en = crate::i18n::is_english();
+    let week = crate::i18n::tr(if en {
+        match day_of_week {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            _ => "Sat",
+        }
+    } else {
+        match day_of_week {
+            0 => "周日",
+            1 => "周一",
+            2 => "周二",
+            3 => "周三",
+            4 => "周四",
+            5 => "周五",
+            _ => "周六",
+        }
+    });
+    let month_en = match month {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
+        7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
     };
     let show_secs = style.shows_seconds();
     let time_part = if use_24h {
@@ -5672,7 +5931,7 @@ fn format_local_time_strings(
     let compact = match style {
         crate::config::IdleTimeStyle::MonthDayCn
         | crate::config::IdleTimeStyle::MonthDayCnSeconds => {
-            format!("{}月{}日 {}", month, day, time_part)
+            if en { format!("{} {} {}", month_en, day, time_part) } else { format!("{}月{}日 {}", month, day, time_part) }
         }
         crate::config::IdleTimeStyle::YearMonthDaySlash => {
             format!("{:04}/{:02}/{:02} {}", year, month, day, time_part)
@@ -5684,12 +5943,12 @@ fn format_local_time_strings(
             format!("{:04}-{:02}-{:02} {}", year, month, day, time_part)
         }
         crate::config::IdleTimeStyle::MonthDayWeek => {
-            format!("{}月{}日 {} {}", month, day, week, time_part)
+            if en { format!("{} {}, {} {}", month_en, day, week, time_part) } else { format!("{}月{}日 {} {}", month, day, week, time_part) }
         }
         crate::config::IdleTimeStyle::TimeOnly
         | crate::config::IdleTimeStyle::TimeSecondsOnly => time_part,
     };
-    let date = format!("{}月{}日 {}", month, day, week);
+    let date = if en { format!("{} {}, {}", month_en, day, week) } else { format!("{}月{}日 {}", month, day, week) };
     (compact, date)
 }
 
@@ -5713,30 +5972,19 @@ fn current_local_time_strings(
 
 pub(super) fn current_xiaoyu_subline(use_24h: bool) -> String {
     let st = unsafe { GetLocalTime() };
-    let week = match st.wDayOfWeek {
-        0 => "周日",
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        _ => "周六",
-    };
+    let (_, date) = format_local_time_strings(
+        st.wYear, st.wMonth, st.wDay, st.wDayOfWeek, st.wHour, st.wMinute, st.wSecond, use_24h,
+        crate::config::IdleTimeStyle::TimeOnly,
+    );
     if use_24h {
-        format!(
-            "{}月{}日 {} · {:02}:{:02}",
-            st.wMonth, st.wDay, week, st.wHour, st.wMinute
-        )
+        format!("{} · {:02}:{:02}", date, st.wHour, st.wMinute)
     } else {
         let h12 = match st.wHour % 12 {
             0 => 12,
             h => h,
         };
         let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
-        format!(
-            "{}月{}日 {} · {:02}:{:02} {}",
-            st.wMonth, st.wDay, week, h12, st.wMinute, meridiem
-        )
+        format!("{} · {:02}:{:02} {}", date, h12, st.wMinute, meridiem)
     }
 }
 

@@ -43,12 +43,29 @@ enum Notification {
 struct CallbackState {
     notify: Sender<Notification>,
     buffer: *mut [u8; BUFFER_SIZE],
+    // 异步 WinHttpSendRequest 的 lpOptional 须持续有效至 HANDLE_CLOSING
+    request_body: Option<*mut [u8]>,
 }
 
 impl Drop for CallbackState {
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.buffer));
+            if let Some(body) = self.request_body {
+                drop(Box::from_raw(body));
+            }
+        }
+    }
+}
+
+struct PendingState(*mut CallbackState);
+
+impl Drop for PendingState {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
         }
     }
 }
@@ -199,13 +216,22 @@ fn http_request(
         ))?;
 
         let (tx, rx) = mpsc::channel();
-        let mut state = Box::new(CallbackState {
+        let (request_body_raw, body_len) = match body {
+            Some(b) if !b.is_empty() => {
+                let len = u32::try_from(b.len()).ok()?;
+                (Some(Box::into_raw(Box::<[u8]>::from(b))), len)
+            }
+            _ => (None, 0),
+        };
+        let buffer_ptr = Box::into_raw(Box::new([0u8; BUFFER_SIZE]));
+        let state_guard = PendingState(Box::into_raw(Box::new(CallbackState {
             notify: tx,
-            buffer: Box::into_raw(Box::new([0u8; BUFFER_SIZE])),
-        });
-        let buffer_ptr = state.buffer;
+            buffer: buffer_ptr,
+            request_body: request_body_raw,
+        })));
         let buffer = buffer_ptr.cast::<c_void>();
-        let context = std::ptr::from_mut(&mut *state) as usize;
+        let body_ptr = request_body_raw.map(|p| (p as *const u8).cast::<c_void>());
+        let context = state_guard.0 as usize;
         if WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_CONTEXT_VALUE,
@@ -228,14 +254,11 @@ fn http_request(
         if previous.is_some_and(|f| f as usize == usize::MAX) {
             return None;
         }
-        let _ = Box::into_raw(state);
+        // 回调注册成功后所有权移交 HANDLE_CLOSING 回调释放
+        std::mem::forget(state_guard);
 
         let header_wide: Vec<u16> = headers.encode_utf16().collect();
         let header_slice = (!header_wide.is_empty()).then_some(header_wide.as_slice());
-        let (body_ptr, body_len) = match body {
-            Some(b) if !b.is_empty() => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
-            _ => (None, 0),
-        };
         if !pending(WinHttpSendRequest(
             request.0,
             header_slice,
@@ -270,6 +293,31 @@ fn http_request(
         }
         let mut bytes = Vec::new();
         if status == 200 {
+            const MAX_INITIAL_PREALLOC_BYTES: usize = 128 * 1024;
+            let mut cl_buf = [0u16; 32];
+            let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
+            let expected_len = if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                PCWSTR::null(),
+                Some(cl_buf.as_mut_ptr().cast()),
+                &mut cl_bytes,
+                null_mut(),
+            )
+            .is_ok()
+            {
+                let units = (cl_bytes as usize / std::mem::size_of::<u16>()).min(cl_buf.len());
+                parse_content_length_utf16(&cl_buf[..units])
+            } else {
+                None
+            };
+            if let Some(len) = expected_len {
+                if len > max_response_bytes {
+                    return None;
+                }
+                // 预分配封顶 128KB，防止服务端虚报超大 Content-Length 触发瞬间内存峰值
+                bytes = Vec::with_capacity(len.min(MAX_INITIAL_PREALLOC_BYTES));
+            }
             loop {
                 if !pending(WinHttpReadData(
                     request.0,
@@ -296,6 +344,24 @@ fn http_request(
     }
 }
 
+fn parse_content_length_utf16(units: &[u16]) -> Option<usize> {
+    let is_trim = |u: &u16| *u == 0 || matches!(*u, 0x20 | 0x09 | 0x0D | 0x0A);
+    let start = units.iter().position(|u| !is_trim(u))?;
+    let end = units.iter().rposition(|u| !is_trim(u))?;
+    let mut parsed = 0usize;
+    for &u in &units[start..=end] {
+        if (b'0' as u16..=b'9' as u16).contains(&u) {
+            parsed = parsed
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((u - b'0' as u16) as usize))
+                .unwrap_or(usize::MAX);
+        } else {
+            return None;
+        }
+    }
+    Some(parsed)
+}
+
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for &b in input.as_bytes() {
@@ -313,12 +379,42 @@ pub fn url_encode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::url_encode;
+    use super::{parse_content_length_utf16, url_encode};
 
     #[test]
     fn url_encodes_utf8_and_reserved_chars() {
         assert_eq!(url_encode("晴天"), "%E6%99%B4%E5%A4%A9");
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(url_encode("Hello_World-1.0~"), "Hello_World-1.0~");
+    }
+
+    #[test]
+    fn parses_utf16_content_length_safely() {
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(parse_content_length_utf16(&to_u16("4096\0")), Some(4096));
+        assert_eq!(parse_content_length_utf16(&to_u16("  123456 \r\n")), Some(123_456));
+        assert_eq!(parse_content_length_utf16(&to_u16("99999999999999999999999999")), Some(usize::MAX));
+        assert_eq!(parse_content_length_utf16(&to_u16("")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("12ab")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("100 200")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("10\t20")), None);
+    }
+
+    #[test]
+    fn callback_state_keeps_request_body_raw_pointer_valid_until_drop() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let payload = b"s=hello&type=1";
+        let body_raw = Box::into_raw(Box::<[u8]>::from(&payload[..]));
+        let body_ptr = body_raw as *const u8;
+        let raw = Box::into_raw(Box::new(super::CallbackState {
+            notify: tx,
+            buffer: Box::into_raw(Box::new([0u8; super::BUFFER_SIZE])),
+            request_body: Some(body_raw),
+        }));
+        unsafe {
+            let view = std::slice::from_raw_parts(body_ptr, payload.len());
+            assert_eq!(view, payload);
+            drop(Box::from_raw(raw));
+        }
     }
 }

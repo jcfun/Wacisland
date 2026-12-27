@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod ai_monitor;
+mod alarm_audio;
 mod audio;
 mod config;
 mod desktop;
@@ -8,6 +9,8 @@ mod display;
 mod drop;
 mod file_relay;
 mod gfx;
+mod hotkey;
+mod i18n;
 mod island;
 mod logger;
 mod lyrics;
@@ -56,8 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
     WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
@@ -96,6 +99,7 @@ struct AppState {
     settings: Option<SettingsWindow>,
     settings_splash_shown: bool,
     tray_menu: Option<TrayMenuWindow>,
+    hotkeys: hotkey::GlobalHotkeyManager,
     _tray: TrayIcon,
     _zorder_guard: TopmostEventGuard,
     activate_msg: u32,
@@ -174,6 +178,9 @@ thread_local! {
 }
 
 fn main() {
+    if alarm_audio::try_run_cli_helper() {
+        return;
+    }
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
@@ -281,7 +288,7 @@ fn main() {
             unsafe { OleUninitialize(); }
             return;
         }
-        let msg = format!("Wacisland 初始化失败：\n{:?}", err);
+        let msg = format!("{}\n{:?}", crate::i18n::tr("Wacisland 初始化失败："), err);
         let wmsg = windows::core::HSTRING::from(msg);
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -293,6 +300,8 @@ fn main() {
         }
     }
 
+    alarm_audio::stop_alarm_sound();
+    alarm_audio::cancel_audio_picker();
     logger::info("BOOT", "========== Wacisland clean shutdown ==========");
     unsafe {
         OleUninitialize();
@@ -300,7 +309,6 @@ fn main() {
 }
 
 const HOTKEY_TOGGLE_PASSTHROUGH: i32 = 1;
-const HOTKEY_TOGGLE_HIDE: i32 = 2;
 
 /// Registers one encoded global hotkey on the island message window.
 fn register_global_hotkey(hwnd: HWND, id: i32, encoded: u32, name: &str) {
@@ -334,12 +342,11 @@ fn register_global_hotkey(hwnd: HWND, id: i32, encoded: u32, name: &str) {
     }
 }
 
-/// Re-register both global hotkeys on the island message window.
+/// Re-register the custom passthrough hotkey on the island message window.
 /// Unregistering first guarantees a changed combo never leaves a stale binding behind.
 fn sync_global_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_HIDE);
     }
     register_global_hotkey(
         hwnd,
@@ -347,11 +354,11 @@ fn sync_global_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         cfg.passthrough_hotkey,
         "Passthrough",
     );
-    register_global_hotkey(hwnd, HOTKEY_TOGGLE_HIDE, cfg.hide_hotkey, "Hide island");
 }
 
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
+    crate::i18n::set_language(cfg.language);
     crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
     let gpu = GpuContext::new()?;
     logger::info(
@@ -377,6 +384,8 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     smtc.set_notify_hwnd(island.hwnd);
     lyrics.set_notify_hwnd(island.hwnd);
     toast.set_notify_hwnd(island.hwnd);
+    let mut hotkeys = hotkey::GlobalHotkeyManager::new(island.hwnd);
+    hotkeys.sync(&cfg);
     let tray = TrayIcon::new(island.hwnd);
     let zorder_guard = TopmostEventGuard::install(island.hwnd);
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -400,6 +409,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         settings: None,
         settings_splash_shown: false,
         tray_menu: None,
+        hotkeys,
         _tray: tray,
         _zorder_guard: zorder_guard,
         activate_msg,
@@ -708,6 +718,7 @@ fn open_or_focus_settings(app: &mut AppState) {
     match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc, play_splash) {
         Ok(mut sw) => {
             app.settings_splash_shown = true;
+            sw.set_hotkey_conflicts(app.hotkeys.conflict_visible, app.hotkeys.conflict_expand);
             logger::info("SETTINGS", "Settings window opened");
             let snap = app.smtc.snapshot();
             sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
@@ -722,6 +733,7 @@ fn open_or_focus_settings(app: &mut AppState) {
 
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
+        app.hotkeys.set_suspended(false, &app.cfg);
         app.island.release_hidden_surfaces_if_hidden();
         app.island.release_cold_caches();
         app.gpu.trim_process_memory();
@@ -897,6 +909,7 @@ unsafe extern "system" fn island_wndproc(
 
         match msg {
             WM_APP_ZORDER_SYNC => {
+                app.island.refresh_fullscreen_immediate(&app.cfg);
                 let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                 app.island.ensure_topmost_if_needed(own_overlay);
                 handled = true;
@@ -1194,6 +1207,7 @@ unsafe extern "system" fn island_wndproc(
                 app.island.on_display_change(&app.gpu, &app.cfg);
                 if let Some(ref mut sw) = app.settings {
                     sw.refresh_monitors();
+                    sw.invalidate_gpus();
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
@@ -1204,36 +1218,42 @@ unsafe extern "system" fn island_wndproc(
                 app.island.mark_dirty();
                 handled = true;
             }
-            WM_APP_TRAY => {
-                let ev = (lparam.0 & 0xFFFF) as u32;
-                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                    app.tray_menu = None;
-                    open_or_focus_settings(app);
-                } else if ev == WM_RBUTTONUP {
-                    pending_menu = Some(None);
-                }
-                handled = true;
-            }
             WM_HOTKEY => {
-                let id = wparam.0 as u32;
-                let change = if id == HOTKEY_TOGGLE_PASSTHROUGH as u32 {
-                    app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
-                    format!(
-                        "Mouse passthrough -> {} via hotkey",
-                        app.cfg.mouse_passthrough
-                    )
-                } else if id == HOTKEY_TOGGLE_HIDE as u32 {
+                let id = wparam.0 as i32;
+                let mut touched = false;
+                if id == hotkey::HOTKEY_ID_TOGGLE_VISIBLE {
                     app.cfg.hidden = !app.cfg.hidden;
-                    format!("Hidden -> {} via hotkey", app.cfg.hidden)
-                } else {
-                    String::new()
-                };
-                if !change.is_empty() {
                     app.cfg.save();
-                    logger::info("HOTKEY", &change);
+                    logger::info(
+                        "HOTKEY",
+                        &format!("Toggle visible triggered -> hidden={}", app.cfg.hidden),
+                    );
+                    touched = true;
+                } else if id == HOTKEY_TOGGLE_PASSTHROUGH {
+                    app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
+                    app.cfg.save();
+                    logger::info(
+                        "HOTKEY",
+                        &format!("Toggle passthrough -> {}", app.cfg.mouse_passthrough),
+                    );
+                    touched = true;
+                } else if id == hotkey::HOTKEY_ID_TOGGLE_EXPAND {
+                    if app.cfg.hidden {
+                        app.cfg.hidden = false;
+                        app.cfg.save();
+                    }
+                    app.island.toggle_expand_by_hotkey();
+                    logger::info(
+                        "HOTKEY",
+                        &format!(
+                            "Toggle expand triggered -> expanded={}",
+                            app.island.is_expanded()
+                        ),
+                    );
+                    touched = true;
+                }
+                if touched {
                     let snap = app.smtc.snapshot();
-                    app.lyrics.sync_media(&snap, &app.cfg);
-                    app.active_lyric = app.lyrics.current_track();
                     app.island.mark_dirty();
                     render_island(
                         &mut app.island,
@@ -1246,8 +1266,18 @@ unsafe extern "system" fn island_wndproc(
                     if let Some(ref mut sw) = app.settings {
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
-                    handled = true;
                 }
+                handled = true;
+            }
+            WM_APP_TRAY => {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    app.tray_menu = None;
+                    open_or_focus_settings(app);
+                } else if ev == WM_RBUTTONUP {
+                    pending_menu = Some(None);
+                }
+                handled = true;
             }
             WM_COMMAND => {
                 let cmd_id = wparam.0 & 0xFFFF;
@@ -1320,7 +1350,6 @@ unsafe extern "system" fn island_wndproc(
             WM_CLOSE => {
                 unsafe {
                     let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
-                    let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_HIDE);
                 }
                 PostQuitMessage(0);
                 handled = true;
@@ -1540,12 +1569,19 @@ unsafe extern "system" fn settings_wndproc(
                         update_theme = Some(app.cfg.theme_mode);
                     }
                     SettingsAction::ConfigChanged => {
+                        crate::i18n::set_language(app.cfg.language);
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
                         sync_global_hotkeys(app.island.hwnd, &app.cfg);
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
                             app.cfg.smtc_manual_source_ids.clone(),
+                        );
+                        app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
+                        app.hotkeys.sync(&app.cfg);
+                        sw.set_hotkey_conflicts(
+                            app.hotkeys.conflict_visible,
+                            app.hotkeys.conflict_expand,
                         );
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);
@@ -1562,6 +1598,11 @@ unsafe extern "system" fn settings_wndproc(
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
                     SettingsAction::None => {
+                        app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
+                        sw.set_hotkey_conflicts(
+                            app.hotkeys.conflict_visible,
+                            app.hotkeys.conflict_expand,
+                        );
                         let snap = app.smtc.snapshot();
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
@@ -1615,7 +1656,22 @@ unsafe extern "system" fn settings_wndproc(
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
                     let (city_ui, city_cfg) = sw.poll_city_search(&mut app.cfg);
                     if city_cfg {
+                        crate::i18n::set_language(app.cfg.language);
+                        crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
+                        app.toast.set_enabled(app.cfg.toast_enabled);
+                        app.smtc.set_selection(
+                            app.cfg.smtc_auto_select,
+                            app.cfg.smtc_manual_source_ids.clone(),
+                        );
+                        app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
+                        app.hotkeys.sync(&app.cfg);
+                        sw.set_hotkey_conflicts(
+                            app.hotkeys.conflict_visible,
+                            app.hotkeys.conflict_expand,
+                        );
                         let snap = app.smtc.snapshot();
+                        app.lyrics.sync_media(&snap, &app.cfg);
+                        app.active_lyric = app.lyrics.current_track();
                         app.island.mark_dirty();
                         render_island(
                             &mut app.island,
@@ -1661,20 +1717,29 @@ unsafe extern "system" fn settings_wndproc(
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let ctrl = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
-                ) as u16
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                };
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let win = ((GetKeyState(VK_LWIN.0 as i32) as u16
+                    | GetKeyState(VK_RWIN.0 as i32) as u16)
                     & 0x8000)
                     != 0;
-                let shift = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
-                ) as u16
-                    & 0x8000)
-                    != 0;
+                let was_recording = sw.is_recording_hotkey();
                 let (ui_changed, cfg_changed) =
-                    sw.on_keydown(wparam.0 as u32, ctrl, shift, &mut app.cfg);
+                    sw.on_keydown(wparam.0 as u32, ctrl, alt, shift, win, &mut app.cfg);
                 if cfg_changed {
+                    app.cfg.save();
                     sync_global_hotkeys(app.island.hwnd, &app.cfg);
+                    app.cfg.save();
+                    app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
+                    app.hotkeys.sync(&app.cfg);
+                    sw.set_hotkey_conflicts(
+                        app.hotkeys.conflict_visible,
+                        app.hotkeys.conflict_expand,
+                    );
                     let snap = app.smtc.snapshot();
                     app.island.mark_dirty();
                     render_island(
@@ -1685,12 +1750,18 @@ unsafe extern "system" fn settings_wndproc(
                         &app.audio,
                         app.active_lyric.as_deref(),
                     );
+                } else if was_recording && !sw.is_recording_hotkey() {
+                    app.hotkeys.set_suspended(false, &app.cfg);
+                    sw.set_hotkey_conflicts(
+                        app.hotkeys.conflict_visible,
+                        app.hotkeys.conflict_expand,
+                    );
                 }
                 if ui_changed {
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
-                handled = ui_changed;
+                handled = ui_changed || was_recording;
             }
             WM_DPICHANGED => {
                 let suggested = (lparam.0 as *const RECT).as_ref().copied();

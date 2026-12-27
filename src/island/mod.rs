@@ -41,7 +41,8 @@ use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
 use crate::weather_vfx::gpu::WeatherVfxEngine;
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
+    current_xiaoyu_subline, side_content_reserve, side_media_width,
+    wave_scale_transition_duration_secs, wave_transition_duration_secs,
     HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
     COMPACT_LYRIC_FONT_SIZE, DUAL_LYRIC_PRIMARY_FONT_SIZE, DUAL_LYRIC_SECONDARY_FONT_SIZE,
     LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
@@ -482,6 +483,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
+    liquid_glass_tick_cache: Option<(Instant, RECT, Rect, f32, f32)>,
     toast_comet: ToastCometRenderer,
     weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
@@ -501,6 +503,8 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    game_mode_active: bool,
+    game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
     passthrough_hovered: bool,
@@ -515,6 +519,8 @@ pub struct IslandWindow {
     collapse_cursor_anchor: Option<(i32, i32)>,
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
+    hotkey_expanded_sticky: bool,
+    audio_output_hint: Option<(String, Instant)>,
     last_idle_clock_stamp: u32,
     dragging_seek: bool,
     seek_preview: Option<f32>,
@@ -537,7 +543,6 @@ pub struct IslandWindow {
     toast_started_at: Option<Instant>,
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
-    banner_width:f32,
     banner_min_width:f32,
     pending_banner_min_width:f32,
     pending_banner: Option<Banner>,
@@ -581,6 +586,7 @@ pub struct IslandWindow {
     clock_tab: crate::clock::ClockTab,
     clock_scroll: usize,
     clock_city_picker: bool,
+    clock_city_region: crate::clock::WorldRegion,
     clock_alarm_editor: Option<crate::widgets::ClockAlarmEditor>,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
@@ -775,6 +781,7 @@ impl IslandWindow {
                 renderer,
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
+                liquid_glass_tick_cache: None,
                 toast_comet: ToastCometRenderer::new(),
                 weather_vfx: WeatherVfxEngine::new(),
                 capture_excluded,
@@ -792,6 +799,8 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                game_mode_active: false,
+                game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
                 passthrough_hovered: false,
@@ -806,6 +815,8 @@ impl IslandWindow {
                 collapse_cursor_anchor: None,
                 last_cursor_screen: None,
                 outside_mouse_down: false,
+                hotkey_expanded_sticky: false,
+                audio_output_hint: None,
                 last_idle_clock_stamp: current_clock_stamp(false),
                 dragging_seek: false,
                 seek_preview: None,
@@ -827,7 +838,6 @@ impl IslandWindow {
                 toast_started_at: None,
                 toast_expires_at: None,
                 active_banner: None,
-                banner_width:0.0,
                 banner_min_width:0.0,
                 pending_banner_min_width:0.0,
                 pending_banner:None,
@@ -876,6 +886,7 @@ impl IslandWindow {
                 clock_tab: crate::clock::ClockTab::WorldClock,
                 clock_scroll: 0,
                 clock_city_picker: false,
+                clock_city_region: crate::clock::WorldRegion::All,
                 clock_alarm_editor: None,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
@@ -904,6 +915,7 @@ impl IslandWindow {
         self.toast_expires_at = Some(now + Duration::from_secs(5));
         self.expanded = false;
         self.expand_hover_bridge = None;
+        crate::alarm_audio::stop_preview_sound();
         self.dirty = true;
     }
 
@@ -938,16 +950,25 @@ impl IslandWindow {
 
     fn dispatch_due_clock_alerts(&mut self, cfg: &AppConfig) {
         if !cfg.clock_widget_enabled {
+            if self.widget_monitor.snapshot().clock.ringing_title.is_some() {
+                self.widget_monitor.clock_service_mut().stop_ringing();
+                crate::alarm_audio::stop_alarm_sound();
+            }
             return;
         }
-        if self.widget_monitor.take_clock_chime() && cfg.clock_alarm_sound {
-            let snd = if cfg.toast_sound == crate::config::ToastSound::Mute {
-                crate::config::ToastSound::Crisp
-            } else {
-                cfg.toast_sound
-            };
-            let vol = cfg.toast_volume_percent.max(55);
-            crate::toast::play_toast_sound(snd, vol);
+        if let Some(cmd) = self.widget_monitor.take_clock_sound_cmd() {
+            match cmd {
+                crate::clock::ClockSoundCommand::Start { ringtone_override } if cfg.clock_alarm_sound => {
+                    crate::alarm_audio::play_alarm_sound(
+                        ringtone_override.unwrap_or(cfg.clock_alarm_ringtone),
+                        &cfg.clock_alarm_custom_path,
+                        cfg.clock_alarm_volume_percent,
+                        true,
+                    );
+                }
+                crate::clock::ClockSoundCommand::Stop => crate::alarm_audio::stop_alarm_sound(),
+                _ => {}
+            }
         }
         if let Some((title, detail)) = self.widget_monitor.take_clock_toast() {
             let id = std::time::SystemTime::now()
@@ -986,7 +1007,6 @@ impl IslandWindow {
     }
 
     fn show_banner(&mut self, banner: Banner, minimum:f32) {
-        if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         if self.dragging_seek {
             unsafe { let _ = ReleaseCapture(); }
             self.dragging_seek = false;
@@ -1020,6 +1040,7 @@ impl IslandWindow {
         }
         self.expanded = false;
         self.expand_hover_bridge = None;
+        crate::alarm_audio::stop_preview_sound();
         self.dirty = true;
     }
 
@@ -1208,12 +1229,12 @@ impl IslandWindow {
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
         {
-            let dev_count = self.widget_monitor.snapshot().battery.devices.len();
-            let max_s = dev_count.saturating_sub(4);
+            let max_s = self.renderer.battery_max_scroll();
+            let cur = self.battery_scroll.min(max_s);
             let next = if delta < 0 {
-                (self.battery_scroll + 1).min(max_s)
+                (cur + 1).min(max_s)
             } else {
-                self.battery_scroll.saturating_sub(1)
+                cur.saturating_sub(1)
             };
             if next != self.battery_scroll {
                 self.battery_scroll = next;
@@ -1333,6 +1354,21 @@ impl IslandWindow {
         }
     }
 
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn toggle_expand_by_hotkey(&mut self) {
+        if self.expanded {
+            self.hotkey_expanded_sticky = false;
+            self.set_expanded_with_reason(false, "global_hotkey");
+        } else {
+            self.expanded_target = crate::widgets::ExpandedTarget::Base;
+            self.hotkey_expanded_sticky = true;
+            self.set_expanded_with_reason(true, "global_hotkey");
+        }
+    }
+
     pub fn set_expanded(&mut self, exp: bool) {
         self.set_expanded_with_reason(exp, "");
     }
@@ -1349,6 +1385,8 @@ impl IslandWindow {
                 self.expand_hover_bridge = self.current_pill_screen_rect();
                 self.collapse_cursor_anchor = None;
             } else {
+                self.hotkey_expanded_sticky = false;
+                crate::alarm_audio::stop_preview_sound();
                 self.expand_hover_bridge = None;
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt).is_ok() } {
@@ -1379,21 +1417,49 @@ impl IslandWindow {
         }
     }
 
+    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool { cfg.mouse_passthrough || self.game_mode_active }
+    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) { self.fullscreen_last_checked = None; self.refresh_fullscreen(cfg); }
+
+    fn reset_pointer_interaction(&mut self) {
+        if self.dragging_seek {
+            unsafe { let _ = ReleaseCapture(); }
+            self.dragging_seek = false;
+        }
+        self.seek_preview = None;
+        self.hover_target = HitTarget::None;
+        self.pressed_target = HitTarget::None;
+        self.pointer_inside_pill = false;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.expand_hover_bridge = None;
+        self.collapse_cursor_anchor = None;
+        self.set_expanded(false);
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
+        use crate::config::FullscreenBehavior as FB;
         let now = Instant::now();
-        let blocked = if !cfg.hide_in_fullscreen {
-            self.fullscreen_last_checked = None;
-            false
+        let (blocked, game_active) = if cfg.fullscreen_behavior == FB::Off {
+            self.fullscreen_last_checked = None; self.game_mode_detector.clear_cache(); (false, false)
         } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
             self.fullscreen_last_checked = Some(now);
-            crate::desktop::fullscreen_on_island_monitor(self.hwnd)
-        } else {
-            return;
-        };
-        if blocked != self.fullscreen_blocked {
-            self.fullscreen_blocked = blocked;
+            match cfg.fullscreen_behavior {
+                FB::HideAll => { self.game_mode_detector.clear_cache(); (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false) }
+                FB::GameMode => (false, self.game_mode_detector.is_game_active(self.hwnd, &cfg.game_mode_processes)),
+                FB::Off => (false, false),
+            }
+        } else { return; };
+        if blocked != self.fullscreen_blocked { self.fullscreen_blocked = blocked; self.dirty = true; }
+        if game_active != self.game_mode_active {
+            self.game_mode_active = game_active;
+            if game_active {
+                self.reset_pointer_interaction();
+            }
+            let (exe, reason) = self.game_mode_detector.last_match();
+            logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
             self.dirty = true;
         }
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
     }
 
     pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
@@ -1449,21 +1515,7 @@ impl IslandWindow {
         }
         self.passthrough_ex_style_active = enabled;
         if enabled {
-            if self.dragging_seek {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-            }
-            self.dragging_seek = false;
-            self.seek_preview = None;
-            self.hover_target = HitTarget::None;
-            self.pressed_target = HitTarget::None;
-            self.pointer_inside_pill = false;
-            self.hover_enter_at = None;
-            self.hover_leave_at = None;
-            self.expand_hover_bridge = None;
-            self.collapse_cursor_anchor = None;
-            self.set_expanded(false);
+            self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
@@ -1482,6 +1534,7 @@ impl IslandWindow {
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.sync_capture_exclusion(cfg);
         if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
@@ -1489,17 +1542,33 @@ impl IslandWindow {
             return;
         }
         if self.passthrough_fade <= 0.001 && self.passthrough_target <= 0.001 {
+            self.liquid_glass_tick_cache = None;
             return;
         }
+        let mut win_rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut win_rect) }.is_err() {
+            self.liquid_glass_tick_cache = None;
+            return;
+        }
+        let style = LiquidGlassStyle::from_config(cfg);
+        let pill = self.renderer.layout.pill;
         if self.liquid_glass.poll_desktop_backdrop(
             gpu,
-            self.hwnd,
+            win_rect,
             self.dpi,
-            self.renderer.layout.pill,
+            pill,
+            style.refraction_strength,
         ) == BackdropUpdate::Updated
         {
             self.dirty = true;
         }
+        self.liquid_glass_tick_cache = Some((
+            Instant::now(),
+            win_rect,
+            pill,
+            style.refraction_strength,
+            self.dpi,
+        ));
     }
 
     fn apply_config_visibility(&mut self, cfg: &AppConfig, media: &MediaSnapshot) {
@@ -1512,23 +1581,11 @@ impl IslandWindow {
             self.is_visible = should_show;
             self.dirty = true;
             if !should_show {
-                if self.dragging_seek {
-                    unsafe { let _ = ReleaseCapture(); }
-                }
-                self.dragging_seek = false;
-                self.seek_preview = None;
-                self.hover_target = HitTarget::None;
-                self.pressed_target = HitTarget::None;
-                self.pointer_inside_pill = false;
+                self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
                 self.passthrough_target = 1.0;
                 self.passthrough_fade = 1.0;
                 self.composition.set_root_opacity(1.0);
-                self.set_expanded(false);
-                self.hover_enter_at = None;
-                self.hover_leave_at = None;
-                self.expand_hover_bridge = None;
-                self.collapse_cursor_anchor = None;
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
@@ -1577,6 +1634,9 @@ impl IslandWindow {
     }
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_duplicator(gpu);
+        self.widget_monitor.on_display_change();
         self.sync_target_monitor(gpu, cfg, true);
     }
 
@@ -1632,6 +1692,8 @@ impl IslandWindow {
     }
 
     fn reposition_on_active_monitor(&mut self) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_retry_backoff();
         self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
@@ -1668,7 +1730,7 @@ impl IslandWindow {
     }
 
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
-        if !self.is_visible {
+        if !self.is_visible || self.fullscreen_blocked {
             return;
         }
         match crate::desktop::ensure_window_topmost_if_needed(self.hwnd, own_overlay) {
@@ -1744,6 +1806,7 @@ impl IslandWindow {
 
     pub fn release_cold_caches(&mut self) {
         self.renderer.release_cold_caches();
+        self.weather_vfx.release_resources();
     }
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
@@ -1820,6 +1883,7 @@ impl IslandWindow {
                 return;
             };
             self.renderer.release_transient_blur_surfaces();
+            self.liquid_glass_tick_cache = None;
             self.liquid_glass.release_swap_chain_target();
             self.toast_comet.release_swap_chain_target();
             self.weather_vfx.release_swap_chain_target();
@@ -1908,7 +1972,7 @@ impl IslandWindow {
     }
 
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         if !self.is_visible {
             return;
         }
@@ -1993,6 +2057,7 @@ impl IslandWindow {
             self.passthrough_target = 1.0;
             self.dirty = true;
         }
+        if self.game_mode_active { return; }
 
         if self.active_banner.is_some() {
             self.hover_enter_at = None;
@@ -2109,6 +2174,7 @@ impl IslandWindow {
             };
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
+                self.hotkey_expanded_sticky = false;
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
@@ -2154,7 +2220,8 @@ impl IslandWindow {
                 self.dirty = true;
             }
             if self.expanded {
-                let relay_sticky = self.is_file_relay_sticky_expanded(cfg);
+                let relay_sticky =
+                    self.is_file_relay_sticky_expanded(cfg) || self.hotkey_expanded_sticky;
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
                         if in_keep_alive || relay_sticky {
@@ -2188,6 +2255,7 @@ impl IslandWindow {
             HitTarget::BtnPrev
             | HitTarget::BtnPlayPause
             | HitTarget::BtnNext
+            | HitTarget::BtnAudioOutput
             | HitTarget::BtnSettings
             | HitTarget::ProgressBar
             | HitTarget::PrevSession
@@ -2437,6 +2505,15 @@ impl IslandWindow {
                 logger::info("UI", "Clicked Next");
                 IslandEvent::MediaCmd(MediaCommand::Next)
             }
+            HitTarget::BtnAudioOutput => {
+                logger::info("UI", "Clicked Audio Output switch");
+                if let Some(res) = crate::audio::cycle_default_audio_output() {
+                    self.audio_output_hint =
+                        Some((res.device_name, Instant::now() + Duration::from_millis(2200)));
+                    self.dirty = true;
+                }
+                IslandEvent::None
+            }
             HitTarget::BtnSettings => {
                 logger::info("UI", "Clicked Settings button on island");
                 IslandEvent::OpenSettings
@@ -2641,7 +2718,7 @@ impl IslandWindow {
                 }
             }
             HitTarget::Clock(clock_hit) => {
-                use crate::clock::{AlarmItem, ClockTab, ALARM_LABEL_PRESETS};
+                use crate::clock::{AlarmItem, AlarmRingtone, ClockTab, ALARM_LABEL_PRESETS};
                 use crate::widgets::{ClockAlarmEditor, ClockHit};
                 match clock_hit {
                     ClockHit::SelectTab(tab) => {
@@ -2649,17 +2726,20 @@ impl IslandWindow {
                         self.clock_scroll = 0;
                         self.clock_city_picker = false;
                         self.clock_alarm_editor = None;
+                        crate::alarm_audio::stop_preview_sound();
                         self.widget_monitor.set_clock_active_tab(tab);
                         self.dirty = true;
                         IslandEvent::None
                     }
                     ClockHit::StopRinging => {
                         self.widget_monitor.clock_service_mut().stop_ringing();
+                        crate::alarm_audio::stop_alarm_sound();
                         self.dirty = true;
                         IslandEvent::None
                     }
                     ClockHit::SnoozeRinging => {
                         self.widget_monitor.clock_service_mut().snooze_ringing();
+                        crate::alarm_audio::stop_alarm_sound();
                         self.dirty = true;
                         IslandEvent::None
                     }
@@ -2667,6 +2747,14 @@ impl IslandWindow {
                         self.clock_city_picker = !self.clock_city_picker;
                         self.clock_scroll = 0;
                         self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::SelectCityRegion(reg) => {
+                        if self.clock_city_region != reg {
+                            self.clock_city_region = reg;
+                            self.clock_scroll = 0;
+                            self.dirty = true;
+                        }
                         IslandEvent::None
                     }
                     ClockHit::AddCity(cid) => {
@@ -2709,6 +2797,7 @@ impl IslandWindow {
                             minute: next_min,
                             repeat_mask: 0,
                             label: "闹钟".to_string(),
+                            ringtone: None,
                         });
                         self.dirty = true;
                         IslandEvent::None
@@ -2731,6 +2820,7 @@ impl IslandWindow {
                                 minute: a.minute,
                                 repeat_mask: a.repeat_mask,
                                 label: a.label.clone(),
+                                ringtone: a.ringtone,
                             });
                             self.dirty = true;
                         }
@@ -2782,7 +2872,34 @@ impl IslandWindow {
                         }
                         IslandEvent::None
                     }
+                    ClockHit::AlarmEdNextRingtone => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.ringtone = match ed.ringtone {
+                                None => Some(AlarmRingtone::ALL[0]),
+                                Some(rt) => AlarmRingtone::ALL.get(rt.to_index() + 1).copied(),
+                            };
+                            if cfg.clock_alarm_sound {
+                                let target_rt = ed.ringtone.unwrap_or(cfg.clock_alarm_ringtone);
+                                let custom_ok = target_rt != AlarmRingtone::Custom
+                                    || (!cfg.clock_alarm_custom_path.is_empty()
+                                        && std::path::Path::new(&cfg.clock_alarm_custom_path).is_file());
+                                if custom_ok {
+                                    crate::alarm_audio::play_alarm_sound(
+                                        target_rt,
+                                        &cfg.clock_alarm_custom_path,
+                                        cfg.clock_alarm_volume_percent,
+                                        false,
+                                    );
+                                } else {
+                                    crate::alarm_audio::stop_preview_sound();
+                                }
+                            }
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
                     ClockHit::AlarmEdSave => {
+                        crate::alarm_audio::stop_preview_sound();
                         if let Some(ed) = self.clock_alarm_editor.take() {
                             let mut alarms = cfg.clock_alarms.clone();
                             if let Some(eid) = ed.editing_id {
@@ -2791,6 +2908,7 @@ impl IslandWindow {
                                     a.minute = ed.minute;
                                     a.repeat_mask = ed.repeat_mask;
                                     a.label = ed.label;
+                                    a.ringtone = ed.ringtone;
                                     a.enabled = true;
                                 }
                             } else {
@@ -2802,6 +2920,7 @@ impl IslandWindow {
                                     enabled: true,
                                     repeat_mask: ed.repeat_mask,
                                     label: ed.label,
+                                    ringtone: ed.ringtone,
                                 });
                             }
                             alarms.sort_by_key(|a| (a.hour, a.minute, a.id));
@@ -2812,11 +2931,13 @@ impl IslandWindow {
                         }
                     }
                     ClockHit::AlarmEdCancel => {
+                        crate::alarm_audio::stop_preview_sound();
                         self.clock_alarm_editor = None;
                         self.dirty = true;
                         IslandEvent::None
                     }
                     ClockHit::AlarmEdDelete => {
+                        crate::alarm_audio::stop_preview_sound();
                         if let Some(ed) = self.clock_alarm_editor.take() {
                             if let Some(eid) = ed.editing_id {
                                 let mut alarms = cfg.clock_alarms.clone();
@@ -3063,10 +3184,16 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
+        }
+        if let Some((_, exp)) = &self.audio_output_hint {
+            if Instant::now() >= *exp {
+                self.audio_output_hint = None;
+                self.dirty = true;
+            }
         }
         if let Some(exp) = self.toast_expires_at {
             if Instant::now() >= exp {
@@ -3235,16 +3362,20 @@ impl IslandWindow {
                         } else {
                             210.0
                         };
-                        self.lyric_transition_min_secs = if matches!(
-                            effective_transition,
-                            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
-                        ) {
-                            wave_transition_duration_secs(
-                                self.lyric_outgoing.char_count(),
-                                self.lyric_current.char_count(),
-                            )
-                        } else {
-                            LYRIC_TRANSITION_MIN_SECS
+                        self.lyric_transition_min_secs = match effective_transition {
+                            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur => {
+                                wave_transition_duration_secs(
+                                    self.lyric_outgoing.char_count(),
+                                    self.lyric_current.char_count(),
+                                )
+                            }
+                            LyricTransition::SlideWaveScale => {
+                                wave_scale_transition_duration_secs(
+                                    self.lyric_outgoing.char_count(),
+                                    self.lyric_current.char_count(),
+                                )
+                            }
+                            _ => LYRIC_TRANSITION_MIN_SECS,
                         };
                         self.lyric_slide_spring = Spring::new(0.0, stiffness, 0.0);
                         self.lyric_slide_spring.set_target(1.0);
@@ -3461,7 +3592,10 @@ impl IslandWindow {
             self.renderer.release_file_relay_icons();
         }
         self.file_relay_was_expanded = relay_expanded_now;
-        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let media_playing = media.has_session && media.is_playing;
+        let widgets_enabled = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let widgets_visible =
+            !side_mode && crate::widgets::has_any_visible_widget_for_media(cfg, media_playing);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
         } else if let crate::widgets::ExpandedTarget::Widget(wk) = self.expanded_target {
@@ -3480,7 +3614,7 @@ impl IslandWindow {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
             }
         }
-        if widgets_visible && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
+        if widgets_enabled && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
@@ -3507,8 +3641,11 @@ impl IslandWindow {
                     0.0,
                 )
             } else {
-                let ext =
-                    crate::widgets::measure_widgets_extension_width_from(cfg, &widget_widths);
+                let ext = crate::widgets::measure_widgets_extension_width_for_media(
+                    cfg,
+                    &widget_widths,
+                    media_playing,
+                );
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 let mut w = (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0);
                 // With the lyric/idle zone inserted among widgets, the renderer
@@ -3606,7 +3743,12 @@ impl IslandWindow {
             (0.0, false)
         };
         let (mut target_w, target_h, target_r, target_morph) = if self.active_banner.is_some() {
-            (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
+            let max_banner_w = if side_mode {
+                SIDE_CANVAS_W - 28.0
+            } else {
+                (mon_w_dip * 0.80).max(260.0)
+            };
+            (self.banner_min_width.min(max_banner_w), 36.0, 18.0, 0.0)
         } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
@@ -3654,6 +3796,7 @@ impl IslandWindow {
             &widget_widths,
             side_mode,
             compact_widgets_only,
+            media_playing,
             dt,
             self.motion_enabled,
         );
@@ -3697,19 +3840,40 @@ impl IslandWindow {
             || self.dragging_seek
             || toast_comet_active
             || clock_realtime_active;
+        let weather_ready = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            ws.valid && !ws.needs_key
+        };
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && self.motion_enabled;
-        let ambient_playing = (media.has_session
+            && weather_ready
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !(self.passthrough_fade <= 0.01 && self.passthrough_target <= 0.01);
+        let on_battery_card = !side_mode
+            && self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && passthrough_opacity > 0.01;
+        self.renderer
+            .sync_battery_card_marquee(on_battery_card, self.motion_enabled);
+        let battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
+        let non_weather_ambient = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
                 || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
             || side_scroll_active
-            || weather_vfx_active;
+            || battery_marquee_active;
+        let ambient_playing = non_weather_ambient || weather_vfx_active;
 
         let canvas_shrink_due = self
             .canvas_shrink_eligible_at
@@ -3900,28 +4064,62 @@ impl IslandWindow {
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
+                self.liquid_glass_tick_cache = None;
                 false
             } else {
-                let _ = self
-                    .liquid_glass
-                    .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+                let style = LiquidGlassStyle::from_config(cfg);
+                let cached = self
+                    .liquid_glass_tick_cache
+                    .take()
+                    .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
+                let (win_rect, need_poll) =
+                    if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
+                        let same_pill = (cached_pill.x - pill.x).abs() < 0.01
+                            && (cached_pill.y - pill.y).abs() < 0.01
+                            && (cached_pill.w - pill.w).abs() < 0.01
+                            && (cached_pill.h - pill.h).abs() < 0.01;
+                        let same_refract =
+                            (cached_refract - style.refraction_strength).abs() < 1e-4;
+                        let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
+                        (Some(wr), !same_pill || !same_refract || !same_dpi)
+                    } else {
+                        let mut wr = RECT::default();
+                        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                            (Some(wr), true)
+                        } else {
+                            (None, false)
+                        }
+                    };
+                if need_poll {
+                    if let Some(wr) = win_rect {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
+                    }
+                }
+                let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
-                    self.hwnd,
+                    win_origin,
                     target_px.width,
                     target_px.height,
                     self.dpi,
                     pill,
                     corner_r,
-                    LiquidGlassStyle::from_config(cfg),
+                    style,
                 );
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 drew
             }
         } else {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
@@ -4000,72 +4198,126 @@ impl IslandWindow {
             None
         };
 
-        self.renderer.render(
-            gpu,
-            &self.dc,
-            &self.target_bitmap,
-            if side_mode {
-                self.composition.clips_side_outline()
-            } else {
-                self.composition.clips_pill()
-            },
-            self.composition.acrylic_available(),
-            cfg,
-            displayed_media,
-            spectrum_levels,
-            pill,
-            corner_r,
-            morph_t,
-            widget_base_w,
-            target_w,
-            self.widget_monitor.snapshot(),
-            widget_anim_frame,
-            compact_widgets_only,
-            displayed_target,
-            if self.active_toast.is_none() && self.active_banner.is_none() {
-                expanded_page_nav(
-                    cfg,
-                    displayed_media,
-                    side_mode,
-                    standalone_widgets,
-                    displayed_target,
-                )
-            } else {
-                (false, false)
-            },
-            self.clipboard_filter,
-            self.clipboard_cat_pos.value,
-            self.clipboard_cat_alpha.value,
-            self.clipboard_scroll,
-            self.battery_scroll,
-            self.calendar_view_mode,
-            self.calendar_view_ym,
-            self.calendar_selected_ymd,
-            self.calendar_scroll,
-            self.clock_tab,
-            self.clock_scroll,
-            self.clock_city_picker,
-            self.clock_alarm_editor.as_ref(),
-            self.file_relay_scroll,
-            self.created_at.elapsed().as_secs_f32(),
-            self.cover_transition,
-            self.track_blur_pulse,
-            allow_blur,
-            self.hover_target,
-            self.pressed_target,
-            self.seek_preview,
-            self.active_toast.as_ref(),
-            self.active_banner.as_ref(),
-            self.pager.slide_spring.value,
-            self.pager.opacity * self.banner_opacity,
-            self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0-self.banner_opacity } else { 0.0 }),
-            lyric_render,
-            xiaoyu_frame.as_ref(),
-            expanded_width,
-            side_shape,
-            self.side_outline.as_ref().map(|(_, geometry)| geometry),
-            liquid_glass_prepass,
-        );
+        let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
+            && morph_t > 0.42
+            && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && weather_ready;
+        let weather_card_visible = on_weather_card && passthrough_opacity > 0.01;
+        let weather_vfx_intensity = if weather_card_visible && self.motion_enabled {
+            let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
+            (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        } else { 0.0 };
+        let anim_time = self.created_at.elapsed().as_secs_f32();
+        let weather_vfx_state = (weather_card_visible && self.motion_enabled)
+            .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
+        let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
+        let is_dark_eff = cfg.is_dark_effective();
+        let weather_pass_params = use_weather_gpu_bg
+            .then(|| {
+                let (f, to, b, s, env) = weather_vfx_state?;
+                let ws = &self.widget_monitor.snapshot().weather;
+                let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                Some(crate::weather_vfx::gpu::WeatherPassParams {
+                    canvas_w: target_px.width,
+                    canvas_h: target_px.height,
+                    dpi: self.dpi,
+                    pill_dip: pill,
+                    corner_r_dip: corner_r,
+                    anim_time,
+                    intensity: weather_vfx_intensity,
+                    is_dark: is_dark_eff,
+                    from: f,
+                    to,
+                    blend: b,
+                    surface: s,
+                    env,
+                    sunrise_mins: ws.sunrise_mins.unwrap_or(360.0),
+                    sunset_mins: ws.sunset_mins.unwrap_or(1080.0),
+                    utc_offset_secs: ws.utc_offset_secs,
+                })
+            })
+            .flatten();
+        {
+            let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
+            let mut bg_fn = |bg_pill: Rect| -> bool {
+                weather_pass_params.is_some_and(|mut params| {
+                    params.pill_dip = bg_pill;
+                    weather_vfx.render_background_to_swap_chain(gpu, swap_chain, &params)
+                })
+            };
+            let weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool> = if use_weather_gpu_bg { Some(&mut bg_fn) } else { None };
+
+            self.renderer.render(
+                gpu,
+                &self.dc,
+                &self.target_bitmap,
+                if side_mode {
+                    self.composition.clips_side_outline()
+                } else {
+                    self.composition.clips_pill()
+                },
+                self.composition.acrylic_available(),
+                cfg,
+                displayed_media,
+                spectrum_levels,
+                pill,
+                corner_r,
+                morph_t,
+                widget_base_w,
+                target_w,
+                self.widget_monitor.snapshot(),
+                widget_anim_frame,
+                compact_widgets_only,
+                displayed_target,
+                if self.active_toast.is_none() && self.active_banner.is_none() {
+                    expanded_page_nav(
+                        cfg,
+                        displayed_media,
+                        side_mode,
+                        standalone_widgets,
+                        displayed_target,
+                    )
+                } else {
+                    (false, false)
+                },
+                self.clipboard_filter,
+                self.clipboard_cat_pos.value,
+                self.clipboard_cat_alpha.value,
+                self.clipboard_scroll,
+                self.battery_scroll,
+                self.calendar_view_mode,
+                self.calendar_view_ym,
+                self.calendar_selected_ymd,
+                self.calendar_scroll,
+                self.clock_tab,
+                self.clock_scroll,
+                self.clock_city_picker,
+                self.clock_city_region,
+                self.clock_alarm_editor.as_ref(),
+                self.file_relay_scroll,
+                anim_time,
+                self.cover_transition,
+                self.track_blur_pulse,
+                allow_blur,
+                self.hover_target,
+                self.pressed_target,
+                self.seek_preview,
+                self.active_toast.as_ref(),
+                self.active_banner.as_ref(),
+                self.pager.slide_spring.value,
+                self.pager.opacity * self.banner_opacity,
+                self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
+                lyric_render,
+                xiaoyu_frame.as_ref(),
+                self.audio_output_hint.as_ref().map(|(s, _)| s.as_str()),
+                expanded_width,
+                side_shape,
+                self.side_outline.as_ref().map(|(_, geometry)| geometry),
+                liquid_glass_prepass,
+                self.motion_enabled,
+                weather_bg_hook,
+            );
+        }
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
@@ -4081,55 +4333,28 @@ impl IslandWindow {
                         pill,
                         corner_r,
                         progress,
-                        cfg.is_dark_effective(),
-                        self.created_at.elapsed().as_secs_f32(),
+                        is_dark_eff,
+                        anim_time,
                     );
                     unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 }
             }
         }
 
-        let weather_vfx_intensity = if !side_mode
-            && self.motion_enabled
-            && self.active_toast.is_none()
-            && self.active_banner.is_none()
-            && passthrough_opacity > 0.01
-            && displayed_target
-                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && morph_t > 0.25
-        {
-            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
-            let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
-            (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        if weather_vfx_intensity > 0.01 {
-            let weather_snap = &self.widget_monitor.snapshot().weather;
-            let vfx_scene = crate::weather_vfx::WeatherScene::from_weather_data(
-                weather_snap.icon,
-                &weather_snap.condition,
-                weather_snap.is_day,
-                weather_snap.wind_kmh,
-            );
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let _ = self.weather_vfx.apply_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                self.created_at.elapsed().as_secs_f32(),
-                weather_vfx_intensity,
-                cfg.is_dark_effective(),
-                vfx_scene,
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
-        } else if self.weather_vfx.is_active() {
-            self.weather_vfx.release_resources();
+        if let Some(params) = weather_pass_params.as_ref() {
+            if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
+                unsafe { self.dc.SetTarget(None) };
+                let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
+                unsafe { self.dc.SetTarget(&self.target_bitmap) };
+            } else if self.weather_vfx.release_refraction_copy() {
+                gpu.trim_gpu_memory();
+            }
+        } else if !use_weather_gpu_bg {
+            if self.weather_vfx.has_transient_targets() {
+                self.weather_vfx.release_transient_targets();
+                gpu.trim_gpu_memory();
+            }
+            if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
         if let Some(wr) = {
             let mut r = RECT::default();
@@ -4228,9 +4453,23 @@ impl IslandWindow {
             }
         }
 
+        // 绘制结束后重读跑马灯需求，避免静态卡片新连长名设备/切样式/翻页时用旧值错误休眠。
+        let post_battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
+        let keep_ambient = ambient_playing || post_battery_marquee_active;
+        let weather_high_fps = weather_vfx_active && !cfg.performance_mode
+            && self.renderer.weather_vfx_needs_high_fps(&self.widget_monitor.snapshot().weather);
+        let weather_only_steady = weather_vfx_active
+            && !fast_animating
+            && !non_weather_ambient
+            && !post_battery_marquee_active
+            && !weather_high_fps;
         let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
-        let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+        let timer_ms = match (cfg.performance_mode, fast_animating, keep_ambient) {
+            (true, false, true) if weather_only_steady => 50,
             (true, true, _) | (true, _, true) => 33,
+            (false, false, true) if weather_only_steady => 40,
             (false, false, true) => ambient_ms,
             _ => 0,
         };
@@ -4238,8 +4477,19 @@ impl IslandWindow {
     }
 
     fn trim_if_idle(&mut self, gpu: &GpuContext) {
+        let mut need_trim = false;
         if self.trim_after.is_some_and(|deadline| Instant::now() >= deadline) {
             self.trim_after = None;
+            need_trim = true;
+        }
+        let on_weather = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
+        if !on_weather && self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+            need_trim = true;
+        }
+        if need_trim {
             gpu.trim_gpu_memory();
         }
     }

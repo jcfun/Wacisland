@@ -23,8 +23,8 @@ use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
-    auto_source_priority_bonus, build_track_query_for_app, is_browser_non_song_duration,
-    is_eligible_for_lyrics_with_duration, source_tiebreak_rank, TrackQuery,
+    auto_source_priority_bonus, build_track_query_inner, is_browser_app,
+    is_eligible_for_lyrics_inner, is_non_song_duration, source_tiebreak_rank, TrackQuery,
 };
 use crate::lyrics::sources::{fetch_from_source, SourceMatch};
 use crate::smtc::MediaSnapshot;
@@ -83,7 +83,7 @@ pub struct LyricTrack {
     pub track_key: String,
     pub source: LyricSource,
     pub score: i32,
-    pub lines: Vec<LyricLine>,
+    pub lines: Arc<[LyricLine]>,
     pub duration_secs: Option<f64>,
 }
 
@@ -157,6 +157,20 @@ impl LyricTrack {
             .unwrap_or(0);
         let cur_idx = self.line_index_at(effective_secs);
 
+        let make_line = |i: usize| {
+            let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
+            LyricDisplayCue::Line {
+                text: self.lines[i].text.as_str(),
+                karaoke_scan: if allow_wbw {
+                    self.lines[i].karaoke_scan_at(effective_secs)
+                } else {
+                    None
+                },
+                secondary,
+                secondary_is_translation,
+            }
+        };
+
         if cur_idx.is_none_or(|i| i < first_vocal_idx) {
             let vocal_time = self.lines[first_vocal_idx].time_secs;
             let rem = vocal_time - effective_secs;
@@ -165,22 +179,7 @@ impl LyricTrack {
                     remaining_secs: rem as f32,
                 };
             }
-            return cur_idx
-                .map(|i| {
-                    let (secondary, secondary_is_translation) =
-                        self.resolve_secondary(i, allow_dual);
-                    LyricDisplayCue::Line {
-                        text: self.lines[i].text.as_str(),
-                        karaoke_scan: if allow_wbw {
-                            self.lines[i].karaoke_scan_at(effective_secs)
-                        } else {
-                            None
-                        },
-                        secondary,
-                        secondary_is_translation,
-                    }
-                })
-                .unwrap_or(LyricDisplayCue::None);
+            return cur_idx.map(make_line).unwrap_or(LyricDisplayCue::None);
         }
 
         let i = cur_idx.unwrap();
@@ -207,17 +206,7 @@ impl LyricTrack {
             }
         }
 
-        let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
-        LyricDisplayCue::Line {
-            text: self.lines[i].text.as_str(),
-            karaoke_scan: if allow_wbw {
-                self.lines[i].karaoke_scan_at(effective_secs)
-            } else {
-                None
-            },
-            secondary,
-            secondary_is_translation,
-        }
+        make_line(i)
     }
 }
 
@@ -257,7 +246,8 @@ struct FetchJob {
     generation: u64,
     track_revision: u64,
     track_key: String,
-    query: TrackQuery,
+    cache_key: CacheKey,
+    query: Arc<TrackQuery>,
     mode: LyricSourceMode,
     manual_source: LyricSource,
     want_wbw: bool,
@@ -308,6 +298,54 @@ fn negative_cache_remove(cache: &mut VecDeque<(CacheKey, Instant)>, key: &CacheK
     cache.retain(|(k, _)| k != key);
 }
 
+fn lookup_cached_track(
+    shared_cache: &SharedLyricCache,
+    cache_key: &CacheKey,
+    track_revision: u64,
+    track_key: &str,
+) -> Option<Arc<LyricTrack>> {
+    let mut cache = shared_cache.lock().ok()?;
+    let pos = cache.iter().position(|(k, _)| k == cache_key)?;
+    let (key, cached) = cache.remove(pos)?;
+    let retagged = Arc::new(LyricTrack {
+        track_revision,
+        track_key: track_key.to_string(),
+        source: cached.source,
+        score: cached.score,
+        lines: Arc::clone(&cached.lines),
+        duration_secs: cached.duration_secs,
+    });
+    cache.push_front((key, cached));
+    Some(retagged)
+}
+
+fn set_current_thread_low_memory_priority() {
+    unsafe {
+        let priority = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: MEMORY_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadMemoryPriority,
+            (&priority as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of_val(&priority) as u32,
+        );
+    }
+}
+
+fn run_fetch_once(job: &FetchJob) -> Option<SourceMatch> {
+    match job.mode {
+        LyricSourceMode::Auto => fetch_auto_concurrent(&job.query, job.want_wbw, &job.cancel),
+        LyricSourceMode::Manual => fetch_from_source(
+            job.manual_source,
+            &job.query,
+            job.want_wbw,
+            &job.cancel,
+            Instant::now() + HARD_TIMEOUT,
+        ),
+    }
+}
+
 pub struct LyricController {
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
     cache: SharedLyricCache,
@@ -343,8 +381,9 @@ impl LyricController {
 
         let _ = thread::Builder::new()
             .name("wacisland-lyrics".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                logger::ensure_thread_stack_guarantee();
                 lyrics_worker_loop(
                     cmd_rx,
                     cur_clone,
@@ -427,8 +466,8 @@ impl LyricController {
             self.reset_wbw_circuit();
         }
         let want_wbw = cfg.word_by_word_lyrics && !self.is_wbw_auto_disabled();
-        let browser_duration_blocked =
-            is_browser_non_song_duration(&media.app_id, media.duration_secs);
+        let is_browser = is_browser_app(&media.app_id);
+        let browser_duration_blocked = is_browser && is_non_song_duration(media.duration_secs);
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
@@ -464,8 +503,9 @@ impl LyricController {
             *active = Arc::clone(&cancel);
         }
 
-        if !is_eligible_for_lyrics_with_duration(
+        if !is_eligible_for_lyrics_inner(
             &media.app_id,
+            is_browser,
             &media.title,
             &media.artist,
             media.duration_secs,
@@ -473,13 +513,13 @@ impl LyricController {
             return;
         }
 
-        let query = build_track_query_for_app(
-            &media.app_id,
+        let query = Arc::new(build_track_query_inner(
+            is_browser,
             &media.title,
             &media.artist,
             &media.album,
             media.duration_secs,
-        );
+        ));
         if query.clean_title.is_empty() {
             return;
         }
@@ -490,26 +530,11 @@ impl LyricController {
             want_wbw,
             &query,
         );
-        if let Ok(mut cache) = self.cache.lock() {
-            if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
-                if let Some((_, cached)) = cache.remove(pos) {
-                    let retagged = Arc::new(LyricTrack {
-                        track_revision: media.track_revision,
-                        track_key: track_key.clone(),
-                        source: cached.source,
-                        score: cached.score,
-                        lines: cached.lines.clone(),
-                        duration_secs: cached.duration_secs,
-                    });
-                    cache.push_front((cache_key, cached));
-                    if let Ok(mut cur) = self.current.lock() {
-                        if self.generation.load(Ordering::SeqCst) == next_gen {
-                            *cur = Some(retagged);
-                        }
-                    }
-                    return;
-                }
-            }
+        if let Some(retagged) =
+            lookup_cached_track(&self.cache, &cache_key, media.track_revision, &track_key)
+        {
+            commit_if_current(&self.current, &self.generation, next_gen, Some(retagged));
+            return;
         }
 
         if let Ok(mut neg) = self.neg_cache.lock() {
@@ -522,6 +547,7 @@ impl LyricController {
             generation: next_gen,
             track_revision: media.track_revision,
             track_key,
+            cache_key,
             query,
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
@@ -539,6 +565,27 @@ impl Drop for LyricController {
         }
         let _ = self.cmd_tx.send(WorkerMsg::Stop);
     }
+}
+
+#[inline]
+fn is_job_stale(job: &FetchJob, generation: &AtomicU64) -> bool {
+    job.cancel.load(Ordering::Relaxed) || generation.load(Ordering::SeqCst) != job.generation
+}
+
+fn commit_if_current(
+    current: &Mutex<Option<Arc<LyricTrack>>>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+    value: Option<Arc<LyricTrack>>,
+) -> bool {
+    current.lock().is_ok_and(|mut cur| {
+        if generation.load(Ordering::SeqCst) == expected_gen {
+            *cur = value;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn post_lyrics_updated(notify_hwnd: &Arc<Mutex<isize>>) {
@@ -567,17 +614,7 @@ fn lyrics_worker_loop(
     wbw_circuit_open: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
-    unsafe {
-        let priority = MEMORY_PRIORITY_INFORMATION {
-            MemoryPriority: MEMORY_PRIORITY_BELOW_NORMAL,
-        };
-        let _ = SetThreadInformation(
-            GetCurrentThread(),
-            ThreadMemoryPriority,
-            (&priority as *const MEMORY_PRIORITY_INFORMATION).cast(),
-            std::mem::size_of_val(&priority) as u32,
-        );
-    }
+    set_current_thread_low_memory_priority();
 
     loop {
         let first = match rx.recv() {
@@ -612,51 +649,19 @@ fn lyrics_worker_loop(
             }
         }
 
-        if pending_job.cancel.load(Ordering::Relaxed)
-            || generation.load(Ordering::SeqCst) != pending_job.generation
-        {
+        if is_job_stale(&pending_job, &generation) {
             continue;
         }
 
-        let cache_key = CacheKey::from_request(
-            pending_job.mode,
-            pending_job.manual_source,
-            pending_job.want_wbw,
-            &pending_job.query,
-        );
+        let cache_key = pending_job.cache_key.clone();
 
-        let cached_hit = if let Ok(mut cache) = shared_cache.lock() {
-            if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
-                cache.remove(pos).map(|(_, cached)| {
-                    let retagged = Arc::new(LyricTrack {
-                        track_revision: pending_job.track_revision,
-                        track_key: pending_job.track_key.clone(),
-                        source: cached.source,
-                        score: cached.score,
-                        lines: cached.lines.clone(),
-                        duration_secs: cached.duration_secs,
-                    });
-                    cache.push_front((cache_key.clone(), cached));
-                    retagged
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(retagged) = cached_hit {
-            let committed = if let Ok(mut cur) = current.lock() {
-                if generation.load(Ordering::SeqCst) == pending_job.generation {
-                    *cur = Some(retagged);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if committed {
+        if let Some(retagged) = lookup_cached_track(
+            &shared_cache,
+            &cache_key,
+            pending_job.track_revision,
+            &pending_job.track_key,
+        ) {
+            if commit_if_current(&current, &generation, pending_job.generation, Some(retagged)) {
                 post_lyrics_updated(&notify_hwnd);
             }
             continue;
@@ -669,59 +674,25 @@ fn lyrics_worker_loop(
         }
 
         let t0 = Instant::now();
-        let mut fetched = match pending_job.mode {
-            LyricSourceMode::Auto => fetch_auto_concurrent(
-                &pending_job.query,
-                pending_job.want_wbw,
-                &pending_job.cancel,
-            ),
-            LyricSourceMode::Manual => fetch_from_source(
-                pending_job.manual_source,
-                &pending_job.query,
-                pending_job.want_wbw,
-                &pending_job.cancel,
-                t0 + HARD_TIMEOUT,
-            ),
-        };
+        let mut fetched = run_fetch_once(&pending_job);
         if fetched.is_none()
             && !pending_job.query.is_browser
-            && !pending_job.cancel.load(Ordering::Relaxed)
-            && generation.load(Ordering::SeqCst) == pending_job.generation
+            && !is_job_stale(&pending_job, &generation)
         {
             let retry_at = Instant::now() + Duration::from_millis(750);
             while Instant::now() < retry_at {
-                if pending_job.cancel.load(Ordering::Relaxed)
-                    || generation.load(Ordering::SeqCst) != pending_job.generation
-                {
+                if is_job_stale(&pending_job, &generation) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            if !pending_job.cancel.load(Ordering::Relaxed)
-                && generation.load(Ordering::SeqCst) == pending_job.generation
-            {
-                let t_retry = Instant::now();
-                fetched = match pending_job.mode {
-                    LyricSourceMode::Auto => fetch_auto_concurrent(
-                        &pending_job.query,
-                        pending_job.want_wbw,
-                        &pending_job.cancel,
-                    ),
-                    LyricSourceMode::Manual => fetch_from_source(
-                        pending_job.manual_source,
-                        &pending_job.query,
-                        pending_job.want_wbw,
-                        &pending_job.cancel,
-                        t_retry + HARD_TIMEOUT,
-                    ),
-                };
+            if !is_job_stale(&pending_job, &generation) {
+                fetched = run_fetch_once(&pending_job);
             }
         }
         let elapsed_ms = t0.elapsed().as_millis();
 
-        if pending_job.cancel.load(Ordering::Relaxed)
-            || generation.load(Ordering::SeqCst) != pending_job.generation
-        {
+        if is_job_stale(&pending_job, &generation) {
             continue;
         }
 
@@ -773,7 +744,7 @@ fn lyrics_worker_loop(
                 track_key: pending_job.track_key.clone(),
                 source: m.source,
                 score: m.score,
-                lines: m.lines,
+                lines: Arc::from(m.lines),
                 duration_secs: m.duration_secs,
             })
         });
@@ -813,24 +784,14 @@ fn lyrics_worker_loop(
             negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
-        let committed = if let Ok(mut cur) = current.lock() {
-            if generation.load(Ordering::SeqCst) == pending_job.generation {
-                *cur = result_arc;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if committed {
+        if commit_if_current(&current, &generation, pending_job.generation, result_arc) {
             post_lyrics_updated(&notify_hwnd);
         }
     }
 }
 
 pub fn fetch_auto_concurrent(
-    query: &TrackQuery,
+    query: &Arc<TrackQuery>,
     want_wbw: bool,
     parent_cancel: &Arc<AtomicBool>,
 ) -> Option<SourceMatch> {
@@ -897,7 +858,7 @@ impl Drop for InFlightSlotGuard {
 
 fn fetch_sources_batch(
     sources: &[LyricSource],
-    query: &TrackQuery,
+    query: &Arc<TrackQuery>,
     want_wbw: bool,
     parent_cancel: &Arc<AtomicBool>,
     fast_window: Duration,
@@ -923,20 +884,18 @@ fn fetch_sources_batch(
             );
             continue;
         };
-        let q = query.clone();
+        let q = Arc::clone(query);
         let tx_c = tx.clone();
         let p_cancel = Arc::clone(parent_cancel);
         let b_cancel = Arc::clone(&batch_cancel);
         let spawn_res = thread::Builder::new()
             .name("wacisland-lrc-src".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                logger::ensure_thread_stack_guarantee();
                 let _slot = slot;
-                let combined_cancel = CombinedCancel {
-                    parent: &p_cancel,
-                    batch: &b_cancel,
-                };
-                let res = if combined_cancel.is_cancelled() {
+                set_current_thread_low_memory_priority();
+                let res = if p_cancel.load(Ordering::Relaxed) || b_cancel.load(Ordering::Relaxed) {
                     None
                 } else {
                     fetch_from_source(source, &q, want_wbw, &b_cancel, stage_deadline)
@@ -988,17 +947,6 @@ fn fetch_sources_batch(
 
     batch_cancel.store(true, Ordering::Relaxed);
     results
-}
-
-struct CombinedCancel<'a> {
-    parent: &'a AtomicBool,
-    batch: &'a AtomicBool,
-}
-
-impl CombinedCancel<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.parent.load(Ordering::Relaxed) || self.batch.load(Ordering::Relaxed)
-    }
 }
 
 pub fn pick_best_auto_match(results: Vec<SourceMatch>) -> Option<SourceMatch> {
@@ -1241,14 +1189,21 @@ mod tests {
     use super::*;
     use crate::lyrics::scoring::build_track_query;
 
+    fn line(time_secs: f64, text: &str) -> LyricLine {
+        LyricLine {
+            time_secs,
+            text: text.into(),
+            explicit_interlude_after: false,
+            words: Vec::new(),
+            translation: None,
+        }
+    }
+
     fn sample_track(source: LyricSource, score: i32) -> SourceMatch {
         SourceMatch {
             source,
             score,
-            lines: vec![
-                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ],
+            lines: vec![line(1.0, "line 1"), line(5.0, "line 2")],
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
             matched_artist: "Artist".into(),
@@ -1331,11 +1286,7 @@ mod tests {
             track_key: make_track_key("qqmusic.exe", "Song", "Artist"),
             source: LyricSource::QqMusic,
             score: 90,
-            lines: vec![
-                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ],
+            lines: vec![line(10.0, "A"), line(20.0, "B"), line(30.0, "C")].into(),
             duration_secs: Some(200.0),
         };
         assert_eq!(track.line_index_at(9.5), None);
@@ -1352,11 +1303,12 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
-                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ],
+                line(0.0, "晴天 - 周杰伦"),
+                line(28.0, "故事的小黄花"),
+                line(33.0, "从出生那年就飘着"),
+                line(50.0, "刮风这天我试过握着你手"),
+            ]
+            .into(),
             duration_secs: Some(269.0),
         };
         assert_eq!(track.display_cue_at(10.0, true), LyricDisplayCue::Line { text: "晴天 - 周杰伦", karaoke_scan: None, secondary: None, secondary_is_translation: false });
@@ -1376,10 +1328,7 @@ mod tests {
             track_key: make_track_key("qqmusic.exe", "Test", "Artist"),
             source: LyricSource::QqMusic,
             score: 100,
-            lines: vec![
-                LyricLine { time_secs: 0.0, text: "起唱第一句".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 180.0, text: "最後一句歌詞".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ],
+            lines: vec![line(0.0, "起唱第一句"), line(180.0, "最後一句歌詞")].into(),
             duration_secs: Some(200.0),
         };
 
@@ -1509,7 +1458,7 @@ mod tests {
     fn live_three_sources_and_auto_latency_under_1s() {
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let q_all = build_track_query("十年", "陈奕迅", "黑白灰", 205.0);
+        let q_all = Arc::new(build_track_query("十年", "陈奕迅", "黑白灰", 205.0));
         for src in [LyricSource::QqMusic, LyricSource::Netease, LyricSource::LrcLib] {
             let t0 = Instant::now();
             let res = fetch_from_source(src, &q_all, true, &cancel, t0 + HARD_TIMEOUT);
@@ -1543,7 +1492,7 @@ mod tests {
         assert_eq!(auto.source, LyricSource::QqMusic, "QQ should win by default on equal studio match");
         assert!(auto_ms <= 1050, "Auto concurrent fetch took too long: {auto_ms}ms");
 
-        let q_jay = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
+        let q_jay = Arc::new(build_track_query("晴天", "周杰伦", "叶惠美", 269.0));
         let t1 = Instant::now();
         let auto_jay = fetch_auto_concurrent(&q_jay, true, &cancel).expect("auto jay match");
         let jay_ms = t1.elapsed().as_millis();

@@ -1,13 +1,18 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 
 use crate::config::LyricSource;
 use crate::lyrics::http::{http_get, http_post, url_encode};
 use crate::lyrics::lrc::{
-    attach_translations, evaluate_lyric_quality, has_word_by_word_data, parse_lrc,
+    attach_translations, clean_lyric_body, evaluate_lyric_quality,
+    finalize_sorted_timed_lines, has_cjk_ideograph, has_kana_or_hangul, has_word_by_word_data,
+    into_trimmed_string, is_credit_line, is_non_lyric_placeholder, is_pure_zh, parse_lrc,
     parse_netease_yrc, parse_qq_yrc, unescape_lrc_entities, LyricLine,
 };
 use crate::lyrics::scoring::{parse_cn_interval_secs, score_candidate, CandidateMeta, TrackQuery};
@@ -22,6 +27,286 @@ pub struct SourceMatch {
     pub matched_artist: String,
 }
 
+// ---------------------------------------------------------------------------
+// 宽松类型化反序列化 Newtype（跳过无用字段并容忍第三方 API null / 类型混用）
+// ---------------------------------------------------------------------------
+
+macro_rules! ignore_other_json {
+    (@skip map, $empty:expr) => {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($empty)
+        }
+    };
+    (@skip seq, $empty:expr) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($empty)
+        }
+    };
+    (@skip num, $empty:expr) => {
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($empty) }
+    };
+    (@skip str, $empty:expr) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($empty) }
+    };
+    ($empty:expr $(, $skip:ident)*) => {
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($empty) }
+        $(ignore_other_json!(@skip $skip, $empty);)*
+    };
+}
+
+fn strip_utf8_bom_bytes(body: &[u8]) -> &[u8] {
+    body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)
+}
+
+fn parse_json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Option<T> {
+    serde_json::from_slice(strip_utf8_bom_bytes(body)).ok()
+}
+
+#[derive(Default)]
+struct OptStr<'a>(Option<Cow<'a, str>>);
+
+impl<'a> OptStr<'a> {
+    fn as_deref(&self) -> Option<&str> { self.0.as_deref() }
+    fn into_string(self) -> String { self.0.map(Cow::into_owned).unwrap_or_default() }
+    fn into_non_empty(self) -> Option<String> {
+        self.0.filter(|s| !s.is_empty()).map(Cow::into_owned)
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt str") }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_string()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+            ignore_other_json!(OptStr(None), map, seq, num);
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OptI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for OptI64 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptI64;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt i64") }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptI64(Some(v))) }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptI64(i64::try_from(v).ok()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                // 防止 1e30 等超大浮点直接 as i64 饱和成 i64::MAX
+                const I64_MIN_F64: f64 = i64::MIN as f64;
+                const I64_UPPER_EXCL_F64: f64 = 9_223_372_036_854_775_808.0;
+                let valid = v.is_finite()
+                    && v.fract() == 0.0
+                    && v >= I64_MIN_F64
+                    && v < I64_UPPER_EXCL_F64;
+                Ok(OptI64(valid.then_some(v as i64)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptI64(v.trim().parse::<i64>().ok()))
+            }
+            ignore_other_json!(OptI64(None), map, seq);
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OptF64<const ALLOW_CN_INTERVAL: bool = false>(Option<f64>);
+
+impl<'de, const ALLOW_CN_INTERVAL: bool> Deserialize<'de> for OptF64<ALLOW_CN_INTERVAL> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const ALLOW_CN_INTERVAL: bool>;
+        impl<'de, const ALLOW_CN_INTERVAL: bool> Visitor<'de> for V<ALLOW_CN_INTERVAL> {
+            type Value = OptF64<ALLOW_CN_INTERVAL>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(if ALLOW_CN_INTERVAL { "opt interval" } else { "opt f64" })
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OptF64(v.is_finite().then_some(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let parsed = if ALLOW_CN_INTERVAL {
+                    parse_cn_interval_secs(v)
+                } else {
+                    None
+                }
+                .or_else(|| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()));
+                Ok(OptF64(parsed))
+            }
+            ignore_other_json!(OptF64(None), map, seq);
+        }
+        d.deserialize_any(V::<ALLOW_CN_INTERVAL>)
+    }
+}
+
+struct LossyVec<T>(Vec<T>);
+
+impl<T> Default for LossyVec<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyVec<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = LossyVec<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt seq") }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(32));
+                // 逐项使用 LossyObj 静默跳过单笔 null 或异常非对象元素
+                while let Some(elem) = seq.next_element::<LossyObj<T>>()? {
+                    if let Some(v) = elem.0 {
+                        out.push(v);
+                    }
+                }
+                Ok(LossyVec(out))
+            }
+            ignore_other_json!(LossyVec(Vec::new()), map, num, str);
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+struct LossyObj<T>(Option<T>);
+
+impl<T> Default for LossyObj<T> {
+    fn default() -> Self { Self(None) }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyObj<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = LossyObj<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt map") }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|v| LossyObj(Some(v)))
+            }
+            ignore_other_json!(LossyObj(None), seq, num, str);
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 各音源精简类型化 API 响应结构
+// ---------------------------------------------------------------------------
+
+macro_rules! api_structs {
+    ($(
+        $(#[serde($($smeta:tt)*)])?
+        struct $name:ident $(<$lt:lifetime>)? {
+            $($(#[serde($($fmeta:tt)*)])? $field:ident : $ty:ty),* $(,)?
+        }
+    )*) => {
+        $(
+            #[derive(Deserialize, Default)]
+            #[serde(default $(, $($smeta)*)?)]
+            struct $name $(<$lt>)? { $($(#[serde($($fmeta)*)])? $field: $ty,)* }
+        )*
+    };
+}
+
+api_structs! {
+    struct VkeysSearchResp<'a> { #[serde(borrow)] data: LossyVec<VkeysSong<'a>> }
+    struct VkeysSong<'a> {
+        id: OptI64, #[serde(borrow)] mid: OptStr<'a>, #[serde(borrow)] song: OptStr<'a>,
+        #[serde(borrow)] singer: OptStr<'a>, #[serde(borrow)] album: OptStr<'a>, interval: OptF64<true>,
+    }
+    struct QqSmartboxResp<'a> { #[serde(borrow)] data: LossyObj<QqSmartboxData<'a>> }
+    struct QqSmartboxData<'a> { #[serde(borrow)] song: LossyObj<QqSmartboxSong<'a>> }
+    struct QqSmartboxSong<'a> { #[serde(borrow)] itemlist: LossyVec<QqSmartboxItem<'a>> }
+    struct QqSmartboxItem<'a> {
+        id: OptI64, #[serde(borrow)] mid: OptStr<'a>, #[serde(borrow)] name: OptStr<'a>, #[serde(borrow)] singer: OptStr<'a>,
+    }
+    struct VkeysLyricResp<'a> { #[serde(borrow)] data: LossyObj<VkeysLyricData<'a>> }
+    struct VkeysLyricData<'a> {
+        #[serde(borrow)] yrc: OptStr<'a>, #[serde(borrow)] lrc: OptStr<'a>, #[serde(borrow)] rc: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a>,
+    }
+    struct VkeysLrcOnlyResp<'a> { #[serde(borrow)] data: LossyObj<VkeysLrcOnlyData<'a>> }
+    struct VkeysLrcOnlyData<'a> {
+        #[serde(borrow)] lrc: OptStr<'a>, #[serde(borrow)] rc: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a>,
+    }
+    struct QqDirectLyricResp<'a> { #[serde(borrow)] lyric: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a> }
+    struct NeSearchResp<'a> { #[serde(borrow)] result: LossyObj<NeSearchResult<'a>> }
+    struct NeSearchResult<'a> { #[serde(borrow)] songs: LossyVec<NeSong<'a>> }
+    struct NeNamed<'a> { #[serde(borrow)] name: OptStr<'a> }
+    struct NeSong<'a> {
+        id: OptI64, #[serde(borrow)] name: OptStr<'a>, #[serde(borrow)] artists: LossyVec<NeNamed<'a>>,
+        #[serde(borrow)] ar: LossyVec<NeNamed<'a>>, #[serde(borrow)] album: LossyObj<NeNamed<'a>>,
+        #[serde(borrow)] al: LossyObj<NeNamed<'a>>, duration: OptF64, dt: OptF64,
+    }
+    struct NeLyricField<'a> { #[serde(borrow)] lyric: OptStr<'a> }
+    struct NeLyricResp<'a> {
+        #[serde(borrow)] yrc: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] lrc: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] tlyric: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] ytlrc: LossyObj<NeLyricField<'a>>,
+    }
+    #[serde(rename_all = "camelCase")]
+    struct LrcLibItem<'a> {
+        #[serde(borrow)] synced_lyrics: OptStr<'a>, #[serde(borrow)] track_name: OptStr<'a>,
+        #[serde(borrow)] artist_name: OptStr<'a>, #[serde(borrow)] album_name: OptStr<'a>, duration: OptF64,
+    }
+    struct KugouSearchResp<'a> { #[serde(borrow)] data: LossyObj<KugouSearchData<'a>> }
+    struct KugouSearchData<'a> { #[serde(borrow)] lists: LossyVec<KugouSong<'a>> }
+    #[serde(rename_all = "PascalCase")]
+    struct KugouSong<'a> {
+        #[serde(borrow)] file_hash: OptStr<'a>, #[serde(borrow)] song_name: OptStr<'a>,
+        #[serde(borrow)] singer_name: OptStr<'a>, #[serde(borrow)] album_name: OptStr<'a>, duration: OptF64,
+    }
+    struct KugouCandResp<'a> { #[serde(borrow)] candidates: LossyVec<KugouCand<'a>> }
+    struct KugouCand<'a> { #[serde(borrow)] id: OptStr<'a>, #[serde(borrow)] accesskey: OptStr<'a> }
+    struct KugouDlResp<'a> { #[serde(borrow)] content: OptStr<'a> }
+    struct KuwoSearchResp<'a> { #[serde(borrow)] abslist: LossyVec<KuwoSong<'a>> }
+    #[serde(rename_all = "UPPERCASE")]
+    struct KuwoSong<'a> {
+        #[serde(borrow)] musicrid: OptStr<'a>, #[serde(borrow)] songname: OptStr<'a>, #[serde(borrow)] name: OptStr<'a>,
+        #[serde(borrow)] artist: OptStr<'a>, #[serde(borrow)] album: OptStr<'a>, duration: OptF64,
+    }
+    struct KuwoLyricResp<'a> { #[serde(borrow)] data: LossyObj<KuwoLyricData<'a>> }
+    struct KuwoLyricData<'a> { #[serde(borrow)] lrclist: LossyVec<KuwoLyricRow<'a>>, songinfo: LossyObj<KuwoSongInfo> }
+    struct KuwoLyricRow<'a> { time: OptF64, #[serde(borrow, rename = "lineLyric")] line_lyric: OptStr<'a> }
+    struct KuwoSongInfo { duration: OptF64 }
+}
+
+// ---------------------------------------------------------------------------
+// 主入口与共用辅助
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_expired(cancel: &AtomicBool, deadline: Instant) -> bool {
+    cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+}
+
 pub fn fetch_from_source(
     source: LyricSource,
     query: &TrackQuery,
@@ -29,7 +314,7 @@ pub fn fetch_from_source(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+    if is_expired(cancel, deadline) {
         return None;
     }
     match source {
@@ -42,66 +327,72 @@ pub fn fetch_from_source(
 }
 
 fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::with_capacity(4);
-    fn push_unique(keys: &mut Vec<String>, kw: String) {
+    fn push_unique(keys: &mut Vec<String>, kw: &str) {
         let trimmed = kw.trim();
-        if trimmed.is_empty() || keys.len() >= 4 {
-            return;
-        }
-        if !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+        if !trimmed.is_empty()
+            && keys.len() < 4
+            && !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed))
+        {
             keys.push(trimmed.to_string());
         }
     }
-
-    let clean_kw_title = |raw: &str| -> String {
-        let stripped = strip_search_noise(raw);
-        if stripped.is_empty() {
-            raw.trim().to_string()
-        } else {
-            stripped
+    fn clean_kw_title(raw: &str) -> Cow<'_, str> {
+        let trimmed = raw.trim();
+        if !trimmed.contains(['(', '（', '[', '【', '《']) {
+            return Cow::Borrowed(trimmed);
         }
-    };
+        let stripped = strip_search_noise(trimmed);
+        if stripped.is_empty() { Cow::Borrowed(trimmed) } else { Cow::Owned(stripped) }
+    }
     fn primary_artist_of(raw: &str) -> &str {
-        raw.split(['/', ',', '、', '&'])
-            .next()
-            .map(str::trim)
-            .unwrap_or("")
+        raw.split(['/', ',', '、', '&']).next().map(str::trim).unwrap_or("")
     }
 
+    let mut keys: Vec<String> = Vec::with_capacity(4);
     let title_cn = clean_kw_title(query.simplified_title());
     let artist_cn = primary_artist_of(query.simplified_artist());
 
     if !title_cn.is_empty() {
         if !artist_cn.is_empty() && !query.artist_is_channel {
-            push_unique(&mut keys, format!("{title_cn} {artist_cn}"));
+            push_unique(&mut keys, &format!("{title_cn} {artist_cn}"));
         } else {
-            push_unique(&mut keys, title_cn.clone());
+            push_unique(&mut keys, &title_cn);
         }
     }
 
     for want_artist in [true, false] {
         for (alt_t_raw, alt_a_raw) in query.alt_simplified_pairs() {
-            if keys.len() >= 4 { return keys; }
+            if keys.len() >= 4 {
+                return keys;
+            }
             let alt_a = primary_artist_of(alt_a_raw);
-            if (!alt_a.is_empty()) != want_artist { continue; }
+            if (!alt_a.is_empty()) != want_artist {
+                continue;
+            }
             let alt_t = clean_kw_title(alt_t_raw);
             if !alt_t.is_empty() {
-                push_unique(&mut keys, if want_artist { format!("{alt_t} {alt_a}") } else { alt_t });
+                if want_artist {
+                    push_unique(&mut keys, &format!("{alt_t} {alt_a}"));
+                } else {
+                    push_unique(&mut keys, &alt_t);
+                }
             }
         }
     }
 
-    if query.is_browser && keys.len() < 4 && !title_cn.is_empty() {
-        push_unique(&mut keys, title_cn);
-    }
-    if query.is_browser {
-        for (alt_t_raw, _) in query.alt_simplified_pairs() {
+    if query.is_browser && keys.len() < 4 {
+        if !title_cn.is_empty() {
+            push_unique(&mut keys, &title_cn);
+        }
+        for (alt_t_raw, alt_a_raw) in query.alt_simplified_pairs() {
             if keys.len() >= 4 {
                 break;
             }
-            let alt_t = clean_kw_title(alt_t_raw);
-            if !alt_t.is_empty() {
-                push_unique(&mut keys, alt_t);
+            if !primary_artist_of(alt_a_raw).is_empty() {
+                let alt_t = clean_kw_title(alt_t_raw);
+                if !alt_t.is_empty() {
+                    push_unique(&mut keys, &alt_t);
+                }
             }
         }
     }
@@ -121,6 +412,25 @@ fn strip_search_noise(s: &str) -> String {
                 out.push(ch);
             }
             _ => {}
+        }
+    }
+    out
+}
+
+fn take_top_n_dedup<T>(
+    mut items: Vec<T>,
+    limit: usize,
+    score_of: impl Fn(&T) -> i32,
+    mut accept_new: impl FnMut(&T) -> bool,
+) -> Vec<T> {
+    items.sort_by_key(|p| std::cmp::Reverse(score_of(p)));
+    let mut out = Vec::with_capacity(items.len().min(limit));
+    for item in items {
+        if accept_new(&item) {
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
         }
     }
     out
@@ -155,15 +465,140 @@ fn finish_match(
     matched_title: String,
     matched_artist: String,
 ) -> Option<SourceMatch> {
-    let lines = parse_lrc(raw_lrc);
-    finish_match_lines(
-        source,
-        meta_score,
-        lines,
-        duration_secs,
-        matched_title,
-        matched_artist,
-    )
+    finish_match_lines(source, meta_score, parse_lrc(raw_lrc), duration_secs, matched_title, matched_artist)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_finish_yrc_or_lrc(
+    source: LyricSource,
+    score: i32,
+    meta: &CandidateMeta,
+    want_wbw: bool,
+    raw_yrc: Option<&str>,
+    parse_yrc: fn(&str) -> Vec<LyricLine>,
+    raw_lrc: Option<&str>,
+    raw_trans: Option<&str>,
+    raw_yrc_trans: Option<&str>,
+) -> Option<SourceMatch> {
+    let trans = raw_trans.unwrap_or("");
+    if want_wbw {
+        if let Some(yrc) = raw_yrc.filter(|s| !s.is_empty()) {
+            let mut yrc_lines = parse_yrc(yrc);
+            if has_word_by_word_data(&yrc_lines) {
+                let mut skip_tlyric = false;
+                if let Some(ytrans) = raw_yrc_trans.filter(|s| !s.is_empty()) {
+                    let attached = attach_translations(&mut yrc_lines, ytrans, false);
+                    let vocal_count = yrc_lines.iter().filter(|l| !is_credit_line(&l.text)).count();
+                    // ytlrc 覆盖率足够时跳过 tlyric，防止 // 留白被邻句偏移译文跨句污染并省去重复解析
+                    skip_tlyric = attached > 0 && attached * 5 >= vocal_count * 4;
+                }
+                if !skip_tlyric && !trans.is_empty() {
+                    attach_translations(&mut yrc_lines, trans, false);
+                }
+                if let Some(res) = finish_match_lines(
+                    source, score, yrc_lines, meta.duration_secs, meta.title.clone(), meta.artist.clone(),
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    if let Some(lrc) = raw_lrc.filter(|s| !s.is_empty()) {
+        let mut lines = parse_lrc(lrc);
+        if !trans.is_empty() {
+            attach_translations(&mut lines, trans, true);
+        }
+        return finish_match_lines(
+            source, score, lines, meta.duration_secs, meta.title.clone(), meta.artist.clone(),
+        );
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 各音源实现
+// ---------------------------------------------------------------------------
+
+fn needs_qq_translation_backfill(lines: &[LyricLine]) -> bool {
+    if lines.iter().any(|l| l.translation.is_some()) {
+        return false;
+    }
+    lines
+        .iter()
+        .filter(|l| !is_credit_line(&l.text) && looks_like_foreign_lyric(&l.text))
+        .count()
+        >= 2
+}
+
+fn try_vkeys_qq_lyric(
+    path: &str,
+    score: i32,
+    meta: &CandidateMeta,
+    want_wbw: bool,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    vkeys_failed: &mut bool,
+) -> Option<SourceMatch> {
+    if *vkeys_failed || is_expired(cancel, deadline) {
+        return None;
+    }
+    let Some((200, body)) = http_get("api.vkeys.cn", path, "", cancel, deadline) else {
+        *vkeys_failed = true;
+        return None;
+    };
+    if want_wbw {
+        let VkeysLyricResp { data: LossyObj(Some(data)) } = parse_json::<VkeysLyricResp>(&body)? else {
+            return None;
+        };
+        try_finish_yrc_or_lrc(
+            LyricSource::QqMusic,
+            score,
+            meta,
+            true,
+            data.yrc.as_deref(),
+            parse_qq_yrc,
+            data.lrc.as_deref(),
+            data.trans.as_deref(),
+            None,
+        )
+    } else {
+        let VkeysLrcOnlyResp { data: LossyObj(Some(data)) } = parse_json::<VkeysLrcOnlyResp>(&body)? else {
+            return None;
+        };
+        try_finish_yrc_or_lrc(
+            LyricSource::QqMusic,
+            score,
+            meta,
+            false,
+            None,
+            parse_qq_yrc,
+            data.lrc.as_deref(),
+            data.trans.as_deref(),
+            None,
+        )
+    }
+}
+
+fn backfill_qq_translation_via_vkeys(
+    path: &str,
+    lines: &mut [LyricLine],
+    cancel: &AtomicBool,
+    deadline: Instant,
+    vkeys_failed: &mut bool,
+) {
+    if *vkeys_failed || is_expired(cancel, deadline) {
+        return;
+    }
+    let Some((200, body)) = http_get("api.vkeys.cn", path, "", cancel, deadline) else {
+        *vkeys_failed = true;
+        return;
+    };
+    let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLrcOnlyResp>(&body) else {
+        return;
+    };
+    if let Some(trans) = data.trans.as_deref().filter(|s| !s.is_empty()) {
+        attach_translations(lines, trans, true);
+    }
 }
 
 fn fetch_qq_music(
@@ -172,19 +607,15 @@ fn fetch_qq_music(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
-    struct QqPick {
-        id: Option<i64>,
-        mid: Option<String>,
-        meta: CandidateMeta,
-        score: i32,
-    }
+    struct QqPick { id: Option<i64>, mid: Option<String>, meta: CandidateMeta, score: i32 }
 
     let keywords = search_keywords_cn(query);
     let mut tried_mids: HashSet<String> = HashSet::new();
     let mut tried_ids: HashSet<i64> = HashSet::new();
+    let mut vkeys_lyric_failed = false;
 
     for kw in &keywords {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let mut picks: Vec<QqPick> = Vec::new();
@@ -192,85 +623,42 @@ fn fetch_qq_music(
 
         let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
         if let Some((200, body)) = http_get("api.vkeys.cn", &vkeys_path, "", cancel, deadline) {
-            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                if let Some(list) = json.get("data").and_then(|v| v.as_array()) {
-                    for item in list.iter().take(12) {
-                        let title = item.get("song").and_then(|v| v.as_str()).unwrap_or("");
-                        let artist = item.get("singer").and_then(|v| v.as_str()).unwrap_or("");
-                        let album = item.get("album").and_then(|v| v.as_str()).unwrap_or("");
-                        let duration_secs = item
-                            .get("interval")
-                            .and_then(|v| {
-                                v.as_str()
-                                    .and_then(parse_cn_interval_secs)
-                                    .or_else(|| v.as_f64())
-                            })
-                            .filter(|&d| d > 1.0);
-                        let meta = CandidateMeta {
-                            title: title.to_string(),
-                            artist: artist.to_string(),
-                            album: album.to_string(),
-                            duration_secs,
-                        };
-                        let Some(score) = score_candidate(query, &meta) else {
-                            continue;
-                        };
-                        let id = item.get("id").and_then(|v| v.as_i64());
-                        let mid = item
-                            .get("mid")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        if id.is_none() && mid.is_none() {
-                            continue;
-                        }
-                        picks.push(QqPick { id, mid, meta, score });
+            if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+                for item in resp.data.0.into_iter().take(12) {
+                    let meta = CandidateMeta {
+                        title: item.song.into_string(),
+                        artist: item.singer.into_string(),
+                        album: item.album.into_string(),
+                        duration_secs: item.interval.0.filter(|&d| d > 1.0),
+                    };
+                    let Some(score) = score_candidate(query, &meta) else { continue };
+                    let mid = item.mid.into_non_empty();
+                    if item.id.0.is_none() && mid.is_none() {
+                        continue;
                     }
+                    picks.push(QqPick { id: item.id.0, mid, meta, score });
                 }
             }
         }
 
-        if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let smart_path =
-                format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
-            if let Some((200, body)) = http_get(
-                "c.y.qq.com",
-                &smart_path,
-                "Referer: https://y.qq.com/\r\n",
-                cancel,
-                deadline,
-            ) {
-                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(items) = json
-                        .pointer("/data/song/itemlist")
-                        .and_then(|v| v.as_array())
-                    {
+        if picks.is_empty() && !is_expired(cancel, deadline) {
+            let smart_path = format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
+            if let Some((200, body)) = http_get("c.y.qq.com", &smart_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
+                if let Some(resp) = parse_json::<QqSmartboxResp>(&body) {
+                    if let Some(items) = resp.data.0.and_then(|d| d.song.0).map(|s| s.itemlist.0) {
                         for item in items {
-                            let title = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let artist = item.get("singer").and_then(|v| v.as_str()).unwrap_or("");
                             let meta = CandidateMeta {
-                                title: title.to_string(),
-                                artist: artist.to_string(),
+                                title: item.name.into_string(),
+                                artist: item.singer.into_string(),
                                 album: String::new(),
                                 duration_secs: None,
                             };
-                            let Some(score) = score_candidate(query, &meta) else {
-                                continue;
-                            };
-                            let mid = item
-                                .get("mid")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            let id = item.get("id").and_then(|v| {
-                                v.as_str()
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .or_else(|| v.as_i64())
-                            });
-                            if mid.is_none() && id.is_none() {
+                            let Some(score) = score_candidate(query, &meta) else { continue };
+                            let mid = item.mid.into_non_empty();
+                            if mid.is_none() && item.id.0.is_none() {
                                 continue;
                             }
-                            picks.push(QqPick { id, mid, meta, score });
+                            picks.push(QqPick { id: item.id.0, mid, meta, score });
                         }
                     }
                 }
@@ -281,144 +669,66 @@ fn fetch_qq_music(
             continue;
         }
 
-        picks.sort_by_key(|p| std::cmp::Reverse(p.score));
-        let mut deduped: Vec<QqPick> = Vec::with_capacity(picks.len().min(3));
-        for p in picks {
+        let deduped = take_top_n_dedup(picks, 3, |p| p.score, |p| {
             let seen_mid = p.mid.as_ref().is_some_and(|m| tried_mids.contains(m));
             let seen_id = p.id.is_some_and(|i| tried_ids.contains(&i));
             if seen_mid || seen_id {
-                continue;
+                return false;
             }
-            if let Some(ref m) = p.mid {
-                tried_mids.insert(m.clone());
-            }
-            if let Some(i) = p.id {
-                tried_ids.insert(i);
-            }
-            deduped.push(p);
-            if deduped.len() >= 3 {
-                break;
-            }
-        }
+            if let Some(ref m) = p.mid { tried_mids.insert(m.clone()); }
+            if let Some(i) = p.id { tried_ids.insert(i); }
+            true
+        });
 
         for picked in deduped {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
 
-            if want_wbw && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-                let vkeys_path = if let Some(ref mid) = picked.mid {
-                    Some(format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
-                } else {
-                    picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}"))
-                };
-                if let Some(path) = vkeys_path {
-                    if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline)
-                    {
-                        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                            let raw_trans = json
-                                .pointer("/data/trans")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if let Some(raw_yrc) = json.pointer("/data/yrc").and_then(|v| v.as_str())
-                            {
-                                let mut yrc_lines = parse_qq_yrc(raw_yrc);
-                                if has_word_by_word_data(&yrc_lines) {
-                                    if !raw_trans.is_empty() {
-                                        attach_translations(&mut yrc_lines, raw_trans);
-                                    }
-                                    if let Some(res) = finish_match_lines(
-                                        LyricSource::QqMusic,
-                                        picked.score,
-                                        yrc_lines,
-                                        picked.meta.duration_secs,
-                                        picked.meta.title.clone(),
-                                        picked.meta.artist.clone(),
-                                    ) {
-                                        return Some(res);
-                                    }
-                                }
-                            }
-                            if let Some(raw_lrc) = json.pointer("/data/lrc").and_then(|v| v.as_str())
-                            {
-                                let mut lines = parse_lrc(raw_lrc);
-                                if !raw_trans.is_empty() {
-                                    attach_translations(&mut lines, raw_trans);
-                                }
-                                if let Some(res) = finish_match_lines(
-                                    LyricSource::QqMusic,
-                                    picked.score,
-                                    lines,
-                                    picked.meta.duration_secs,
-                                    picked.meta.title.clone(),
-                                    picked.meta.artist.clone(),
-                                ) {
-                                    return Some(res);
-                                }
-                            }
-                        }
+            let vkeys_path = picked
+                .mid
+                .as_ref()
+                .map(|mid| format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
+                .or_else(|| picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}")));
+
+            if want_wbw {
+                if let Some(ref path) = vkeys_path {
+                    if let Some(res) = try_vkeys_qq_lyric(
+                        path, picked.score, &picked.meta, true, cancel, deadline, &mut vkeys_lyric_failed,
+                    ) {
+                        return Some(res);
                     }
                 }
             }
 
+            // 非逐字优先直连 c.y.qq.com 保持官方 CDN 低延迟与 WBW 熔断生效；外语缺译文时再按需通过 vkeys 补挂
             if let Some(ref mid) = picked.mid {
-                let lrc_path = format!(
-                    "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1",
-                    url_encode(mid)
-                );
-                if let Some((200, body)) = http_get(
-                    "c.y.qq.com",
-                    &lrc_path,
-                    "Referer: https://y.qq.com/\r\n",
-                    cancel,
-                    deadline,
-                ) {
-                    if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                        let raw_trans = json.get("trans").and_then(|v| v.as_str()).unwrap_or("");
-                        if let Some(raw_lrc) = json.get("lyric").and_then(|v| v.as_str()) {
-                            let mut lines = parse_lrc(raw_lrc);
-                            if !raw_trans.is_empty() {
-                                attach_translations(&mut lines, raw_trans);
+                let lrc_path = format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", url_encode(mid));
+                if let Some((200, body)) = http_get("c.y.qq.com", &lrc_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
+                    if let Some(resp) = parse_json::<QqDirectLyricResp>(&body) {
+                        if let Some(mut res) = try_finish_yrc_or_lrc(
+                            LyricSource::QqMusic, picked.score, &picked.meta, false,
+                            None, parse_qq_yrc, resp.lyric.as_deref(), resp.trans.as_deref(), None,
+                        ) {
+                            if needs_qq_translation_backfill(&res.lines) {
+                                if let Some(ref path) = vkeys_path {
+                                    backfill_qq_translation_via_vkeys(
+                                        path, &mut res.lines, cancel, deadline, &mut vkeys_lyric_failed,
+                                    );
+                                }
                             }
-                            if let Some(res) = finish_match_lines(
-                                LyricSource::QqMusic,
-                                picked.score,
-                                lines,
-                                picked.meta.duration_secs,
-                                picked.meta.title.clone(),
-                                picked.meta.artist.clone(),
-                            ) {
-                                return Some(res);
-                            }
+                            return Some(res);
                         }
                     }
                 }
             }
 
             if !want_wbw {
-                if let Some(id) = picked.id {
-                    if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-                        let path = format!("/v2/music/tencent/lyric?id={id}");
-                        if let Some((200, body)) =
-                            http_get("api.vkeys.cn", &path, "", cancel, deadline)
-                        {
-                            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                                if let Some(raw_lrc) =
-                                    json.pointer("/data/lrc").and_then(|v| v.as_str())
-                                {
-                                    if let Some(res) = finish_match(
-                                        LyricSource::QqMusic,
-                                        picked.score,
-                                        raw_lrc,
-                                        picked.meta.duration_secs,
-                                        picked.meta.title,
-                                        picked.meta.artist,
-                                    ) {
-                                        return Some(res);
-                                    }
-                                }
-                            }
-                        }
+                if let Some(ref path) = vkeys_path {
+                    if let Some(res) = try_vkeys_qq_lyric(
+                        path, picked.score, &picked.meta, false, cancel, deadline, &mut vkeys_lyric_failed,
+                    ) {
+                        return Some(res);
                     }
                 }
             }
@@ -434,94 +744,54 @@ fn fetch_netease(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
+    struct NePick { id: i64, meta: CandidateMeta, score: i32 }
+
     let fake_ip = pseudo_cn_ip();
     let headers = format!(
         "Content-Type: application/x-www-form-urlencoded\r\nReferer: https://music.163.com/\r\nX-Real-IP: {fake_ip}\r\n"
     );
-
-    struct NePick {
-        id: i64,
-        meta: CandidateMeta,
-        score: i32,
-    }
-
-    let keywords = search_keywords_cn(query);
     let lyric_headers = format!("Referer: https://music.163.com/\r\nX-Real-IP: {fake_ip}\r\n");
+    let keywords = search_keywords_cn(query);
     let mut tried_ids: HashSet<i64> = HashSet::new();
 
     for kw in &keywords {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let mut picks: Vec<NePick> = Vec::new();
         let word = url_encode(kw);
         let form = format!("s={word}&type=1&limit=15&offset=0");
 
-        if let Some((200, body)) = http_post(
-            "music.163.com",
-            "/api/search/get/web",
-            &headers,
-            form.as_bytes(),
-            cancel,
-            deadline,
-        ) {
-            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                if let Some(songs) = json.pointer("/result/songs").and_then(|v| v.as_array()) {
-                    for song in songs {
-                        let Some(id) = song.get("id").and_then(|v| v.as_i64()) else {
-                            continue;
-                        };
-                        let title = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let artist = extract_netease_artists(song);
-                        let album = song
-                            .pointer("/album/name")
-                            .or_else(|| song.pointer("/al/name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let duration_secs = song
-                            .get("duration")
-                            .or_else(|| song.get("dt"))
-                            .and_then(|v| v.as_f64())
-                            .map(|ms| ms / 1000.0)
-                            .filter(|&d| d > 1.0);
-                        let meta = CandidateMeta {
-                            title: title.to_string(),
-                            artist,
-                            album: album.to_string(),
-                            duration_secs,
-                        };
-                        let Some(score) = score_candidate(query, &meta) else {
-                            continue;
-                        };
-                        picks.push(NePick { id, meta, score });
-                    }
+        if let Some((200, body)) = http_post("music.163.com", "/api/search/get/web", &headers, form.as_bytes(), cancel, deadline) {
+            if let Some(NeSearchResp { result: LossyObj(Some(res)) }) = parse_json::<NeSearchResp>(&body) {
+                for song in res.songs.0 {
+                    let Some(id) = song.id.0 else { continue };
+                    let artist_list = if !song.artists.0.is_empty() { &song.artists.0 } else { &song.ar.0 };
+                    let artist = artist_list.iter().filter_map(|a| a.name.as_deref()).collect::<Vec<_>>().join(" / ");
+                    let album = song.album.0.and_then(|a| a.name.0).or_else(|| song.al.0.and_then(|a| a.name.0))
+                        .map(Cow::into_owned).unwrap_or_default();
+                    let duration_secs = song.duration.0.or(song.dt.0).map(|ms| ms / 1000.0).filter(|&d| d > 1.0);
+                    let meta = CandidateMeta { title: song.name.into_string(), artist, album, duration_secs };
+                    let Some(score) = score_candidate(query, &meta) else { continue };
+                    picks.push(NePick { id, meta, score });
                 }
             }
         }
 
-        if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if picks.is_empty() && !is_expired(cancel, deadline) {
             let path = format!("/v2/music/netease?word={word}");
             if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(list) = json.get("data").and_then(|v| v.as_array()) {
-                        for item in list.iter().take(12) {
-                            let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
-                                continue;
-                            };
-                            let title = item.get("song").and_then(|v| v.as_str()).unwrap_or("");
-                            let artist = item.get("singer").and_then(|v| v.as_str()).unwrap_or("");
-                            let album = item.get("album").and_then(|v| v.as_str()).unwrap_or("");
-                            let meta = CandidateMeta {
-                                title: title.to_string(),
-                                artist: artist.to_string(),
-                                album: album.to_string(),
-                                duration_secs: None,
-                            };
-                            let Some(score) = score_candidate(query, &meta) else {
-                                continue;
-                            };
-                            picks.push(NePick { id, meta, score });
-                        }
+                if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+                    for item in resp.data.0.into_iter().take(12) {
+                        let Some(id) = item.id.0 else { continue };
+                        let meta = CandidateMeta {
+                            title: item.song.into_string(),
+                            artist: item.singer.into_string(),
+                            album: item.album.into_string(),
+                            duration_secs: None,
+                        };
+                        let Some(score) = score_candidate(query, &meta) else { continue };
+                        picks.push(NePick { id, meta, score });
                     }
                 }
             }
@@ -531,124 +801,52 @@ fn fetch_netease(
             continue;
         }
 
-        picks.sort_by_key(|p| std::cmp::Reverse(p.score));
-        let mut deduped: Vec<NePick> = Vec::with_capacity(picks.len().min(3));
-        for p in picks {
-            if tried_ids.insert(p.id) {
-                deduped.push(p);
-                if deduped.len() >= 3 {
-                    break;
-                }
-            }
-        }
-
+        let deduped = take_top_n_dedup(picks, 3, |p| p.score, |p| tried_ids.insert(p.id));
         for picked in deduped {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
 
             let lyric_path = if want_wbw {
-                format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1&yv=1", picked.id)
+                format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1&yv=1&ytv=-1", picked.id)
             } else {
                 format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1", picked.id)
             };
-            if let Some((200, body)) =
-                http_get("music.163.com", &lyric_path, &lyric_headers, cancel, deadline)
-            {
-                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                    let raw_trans = json
-                        .pointer("/tlyric/lyric")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if want_wbw {
-                        if let Some(raw_yrc) = json.pointer("/yrc/lyric").and_then(|v| v.as_str()) {
-                            let mut yrc_lines = parse_netease_yrc(raw_yrc);
-                            if has_word_by_word_data(&yrc_lines) {
-                                if !raw_trans.is_empty() {
-                                    attach_translations(&mut yrc_lines, raw_trans);
-                                }
-                                if let Some(res) = finish_match_lines(
-                                    LyricSource::Netease,
-                                    picked.score,
-                                    yrc_lines,
-                                    picked.meta.duration_secs,
-                                    picked.meta.title.clone(),
-                                    picked.meta.artist.clone(),
-                                ) {
-                                    return Some(res);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(raw_lrc) = json.pointer("/lrc/lyric").and_then(|v| v.as_str()) {
-                        let mut lines = parse_lrc(raw_lrc);
-                        if !raw_trans.is_empty() {
-                            attach_translations(&mut lines, raw_trans);
-                        }
-                        if let Some(res) = finish_match_lines(
-                            LyricSource::Netease,
-                            picked.score,
-                            lines,
-                            picked.meta.duration_secs,
-                            picked.meta.title.clone(),
-                            picked.meta.artist.clone(),
-                        ) {
-                            return Some(res);
-                        }
+            if let Some((200, body)) = http_get("music.163.com", &lyric_path, &lyric_headers, cancel, deadline) {
+                if let Some(resp) = parse_json::<NeLyricResp>(&body) {
+                    if let Some(res) = try_finish_yrc_or_lrc(
+                        LyricSource::Netease, picked.score, &picked.meta, want_wbw,
+                        resp.yrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
+                        parse_netease_yrc,
+                        resp.lrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
+                        resp.tlyric.0.as_ref().and_then(|f| f.lyric.as_deref()),
+                        resp.ytlrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
+                    ) {
+                        return Some(res);
                     }
                 }
             }
 
-            if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            if !is_expired(cancel, deadline) {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
                 if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                    if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                        let raw_trans = json
-                            .pointer("/data/trans")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if want_wbw {
-                            if let Some(raw_yrc) =
-                                json.pointer("/data/yrc").and_then(|v| v.as_str())
-                            {
-                                let mut yrc_lines = parse_netease_yrc(raw_yrc);
-                                if has_word_by_word_data(&yrc_lines) {
-                                    if !raw_trans.is_empty() {
-                                        attach_translations(&mut yrc_lines, raw_trans);
-                                    }
-                                    if let Some(res) = finish_match_lines(
-                                        LyricSource::Netease,
-                                        picked.score,
-                                        yrc_lines,
-                                        picked.meta.duration_secs,
-                                        picked.meta.title.clone(),
-                                        picked.meta.artist.clone(),
-                                    ) {
-                                        return Some(res);
-                                    }
-                                }
-                            }
-                        }
-                        let raw_lrc = json
-                            .pointer("/data/lrc")
-                            .or_else(|| json.pointer("/data/rc"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if !raw_lrc.is_empty() {
-                            let mut lines = parse_lrc(raw_lrc);
-                            if !raw_trans.is_empty() {
-                                attach_translations(&mut lines, raw_trans);
-                            }
-                            if let Some(res) = finish_match_lines(
-                                LyricSource::Netease,
-                                picked.score,
-                                lines,
-                                picked.meta.duration_secs,
-                                picked.meta.title,
-                                picked.meta.artist,
+                    if want_wbw {
+                        if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
+                            let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
+                            if let Some(res) = try_finish_yrc_or_lrc(
+                                LyricSource::Netease, picked.score, &picked.meta, true,
+                                data.yrc.as_deref(), parse_netease_yrc, raw_lrc, data.trans.as_deref(), None,
                             ) {
                                 return Some(res);
                             }
+                        }
+                    } else if let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLrcOnlyResp>(&body) {
+                        let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
+                        if let Some(res) = try_finish_yrc_or_lrc(
+                            LyricSource::Netease, picked.score, &picked.meta, false,
+                            None, parse_netease_yrc, raw_lrc, data.trans.as_deref(), None,
+                        ) {
+                            return Some(res);
                         }
                     }
                 }
@@ -659,26 +857,8 @@ fn fetch_netease(
     None
 }
 
-fn extract_netease_artists(song: &Value) -> String {
-    let arr = song
-        .get("artists")
-        .or_else(|| song.get("ar"))
-        .and_then(|v| v.as_array());
-    let Some(arr) = arr else {
-        return String::new();
-    };
-    let names: Vec<&str> = arr
-        .iter()
-        .filter_map(|a| a.get("name").and_then(|v| v.as_str()))
-        .collect();
-    names.join(" / ")
-}
-
 fn pseudo_cn_ip() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(12345);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(12345);
     let b = ((nanos >> 4) % 200) + 20;
     let c = ((nanos >> 12) % 200) + 20;
     let d = ((nanos >> 20) % 200) + 20;
@@ -738,13 +918,9 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
     paths
 }
 
-fn fetch_lrclib(
-    query: &TrackQuery,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Option<SourceMatch> {
+fn fetch_lrclib(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
     for path in build_lrclib_search_paths(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         if let Some(hit) = query_lrclib_path(&path, query, cancel, deadline) {
@@ -754,187 +930,73 @@ fn fetch_lrclib(
     None
 }
 
-fn query_lrclib_path(
-    path: &str,
-    query: &TrackQuery,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Option<SourceMatch> {
-    let (200, body) = http_get("lrclib.net", path, "", cancel, deadline)? else {
-        return None;
-    };
-    let list = serde_json::from_slice::<Value>(&body).ok()?;
-    let items = list.as_array()?;
+fn query_lrclib_path(path: &str, query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
+    let (200, body) = http_get("lrclib.net", path, "", cancel, deadline)? else { return None };
+    let items = parse_json::<LossyVec<LrcLibItem>>(&body)?.0;
 
     let mut best: Option<SourceMatch> = None;
-    for item in items.iter().take(20) {
-        let synced = item
-            .get("syncedLyrics")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if synced.trim().is_empty() {
+    for item in items.into_iter().take(20) {
+        let Some(synced) = item.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) else {
             continue;
-        }
-        let title = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
-        let artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
-        let album = item.get("albumName").and_then(|v| v.as_str()).unwrap_or("");
-        let duration_secs = item
-            .get("duration")
-            .and_then(|v| v.as_f64())
-            .filter(|&d| d > 1.0);
+        };
+        let duration_secs = item.duration.0.filter(|&d| d > 1.0);
         let meta = CandidateMeta {
-            title: title.to_string(),
-            artist: artist.to_string(),
-            album: album.to_string(),
+            title: item.track_name.into_string(),
+            artist: item.artist_name.into_string(),
+            album: item.album_name.into_string(),
             duration_secs,
         };
-        let Some(meta_score) = score_candidate(query, &meta) else {
-            continue;
-        };
-        if let Some(candidate) = finish_match(
-            LyricSource::LrcLib,
-            meta_score,
-            synced,
-            duration_secs,
-            meta.title,
-            meta.artist,
-        ) {
+        let Some(meta_score) = score_candidate(query, &meta) else { continue };
+        if let Some(candidate) = finish_match(LyricSource::LrcLib, meta_score, synced, duration_secs, meta.title, meta.artist) {
             if best.as_ref().is_none_or(|b| candidate.score > b.score) {
                 best = Some(candidate);
             }
         }
     }
-
     best
 }
 
-fn fetch_kugou(
-    query: &TrackQuery,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Option<SourceMatch> {
+fn fetch_kugou(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
     let mut tried_hashes: HashSet<String> = HashSet::new();
 
     for kw in search_keywords_cn(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
-        let word = url_encode(&kw);
-        let search_path = format!(
-            "/song_search_v2?keyword={word}&page=1&pagesize=10&platform=WebFilter"
-        );
-        let Some((200, body)) = http_get("songsearch.kugou.com", &search_path, "", cancel, deadline)
-        else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_slice::<Value>(&body) else {
-            continue;
-        };
-        let Some(list) = json.pointer("/data/lists").and_then(|v| v.as_array()) else {
-            continue;
-        };
+        let search_path = format!("/song_search_v2?keyword={}&page=1&pagesize=10&platform=WebFilter", url_encode(&kw));
+        let Some((200, body)) = http_get("songsearch.kugou.com", &search_path, "", cancel, deadline) else { continue };
+        let Some(KugouSearchResp { data: LossyObj(Some(data)) }) = parse_json::<KugouSearchResp>(&body) else { continue };
 
         let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
-        for item in list.iter().take(10) {
-            let hash = item
-                .get("FileHash")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if hash.is_empty() {
-                continue;
-            }
-            let title = strip_em_tags(item.get("SongName").and_then(|v| v.as_str()).unwrap_or(""));
-            let artist = strip_em_tags(item.get("SingerName").and_then(|v| v.as_str()).unwrap_or(""));
-            let album = strip_em_tags(item.get("AlbumName").and_then(|v| v.as_str()).unwrap_or(""));
-            let duration_secs = item
-                .get("Duration")
-                .and_then(|v| v.as_f64())
-                .filter(|&d| d > 1.0);
-            let meta = CandidateMeta {
-                title: title.clone(),
-                artist: artist.clone(),
-                album,
-                duration_secs,
-            };
-            let Some(score) = score_candidate(query, &meta) else {
-                continue;
-            };
+        for item in data.lists.0.into_iter().take(10) {
+            let hash = item.file_hash.as_deref().unwrap_or("").trim();
+            if hash.is_empty() { continue; }
+            let title = strip_em_tags(item.song_name.as_deref().unwrap_or(""));
+            let artist = strip_em_tags(item.singer_name.as_deref().unwrap_or(""));
+            let album = strip_em_tags(item.album_name.as_deref().unwrap_or(""));
+            let duration_secs = item.duration.0.filter(|&d| d > 1.0);
+            let meta = CandidateMeta { title: title.clone(), artist: artist.clone(), album, duration_secs };
+            let Some(score) = score_candidate(query, &meta) else { continue };
             ranked.push((score, hash.to_string(), duration_secs, title, artist));
         }
-        ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
 
-        let mut tried_this_kw = 0usize;
-        for (meta_score, hash, duration_secs, title, artist) in ranked {
-            if tried_this_kw >= 3 {
-                break;
-            }
-            if !tried_hashes.insert(hash.clone()) {
-                continue;
-            }
-            tried_this_kw += 1;
-
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let top = take_top_n_dedup(ranked, 3, |r| r.0, |r| tried_hashes.insert(r.1.clone()));
+        for (meta_score, hash, duration_secs, title, artist) in top {
+            if is_expired(cancel, deadline) {
                 return None;
             }
             let dur_ms = duration_secs.map(|d| (d * 1000.0).round() as u64).unwrap_or(0);
-            let cand_path = format!(
-                "/search?ver=1&man=yes&client=pc&hash={}&duration={}",
-                url_encode(&hash),
-                dur_ms
-            );
-            let Some((200, cand_body)) =
-                http_get("lyrics.kugou.com", &cand_path, "", cancel, deadline)
-            else {
-                continue;
-            };
-            let Ok(cand_json) = serde_json::from_slice::<Value>(&cand_body) else {
-                continue;
-            };
-            let Some(first_cand) = cand_json
-                .get("candidates")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-            else {
-                continue;
-            };
-            let id = first_cand
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let accesskey = first_cand
-                .get("accesskey")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if id.is_empty() || accesskey.is_empty() {
-                continue;
-            }
-            let dl_path = format!(
-                "/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
-                url_encode(id),
-                url_encode(accesskey)
-            );
-            let Some((200, dl_body)) = http_get("lyrics.kugou.com", &dl_path, "", cancel, deadline)
-            else {
-                continue;
-            };
-            let Ok(dl_json) = serde_json::from_slice::<Value>(&dl_body) else {
-                continue;
-            };
-            let Some(b64) = dl_json.get("content").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(raw_lrc) = decode_base64_utf8(b64) else {
-                continue;
-            };
-            if let Some(matched) = finish_match(
-                LyricSource::Kugou,
-                meta_score,
-                &raw_lrc,
-                duration_secs,
-                title,
-                artist,
-            ) {
+            let cand_path = format!("/search?ver=1&man=yes&client=pc&hash={}&duration={dur_ms}", url_encode(&hash));
+            let Some((200, cand_body)) = http_get("lyrics.kugou.com", &cand_path, "", cancel, deadline) else { continue };
+            let Some(cand_resp) = parse_json::<KugouCandResp>(&cand_body) else { continue };
+            let Some(first_cand) = cand_resp.candidates.0.first() else { continue };
+            let (id, accesskey) = (first_cand.id.as_deref().unwrap_or(""), first_cand.accesskey.as_deref().unwrap_or(""));
+            if id.is_empty() || accesskey.is_empty() { continue; }
+            let dl_path = format!("/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8", url_encode(id), url_encode(accesskey));
+            let Some((200, dl_body)) = http_get("lyrics.kugou.com", &dl_path, "", cancel, deadline) else { continue };
+            let Some(KugouDlResp { content }) = parse_json::<KugouDlResp>(&dl_body) else { continue };
+            let Some(raw_lrc) = content.as_deref().and_then(decode_base64_utf8) else { continue };
+            if let Some(matched) = finish_match(LyricSource::Kugou, meta_score, &raw_lrc, duration_secs, title, artist) {
                 return Some(matched);
             }
         }
@@ -942,145 +1004,259 @@ fn fetch_kugou(
     None
 }
 
-fn fetch_kuwo(
-    query: &TrackQuery,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Option<SourceMatch> {
+fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
     let mut tried_rids: HashSet<String> = HashSet::new();
 
     for kw in search_keywords_cn(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
-        let word = url_encode(&kw);
         let search_path = format!(
-            "/r.s?all={word}&ft=music&client=kt&pn=0&rn=10&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1&mobi=1"
+            "/r.s?all={}&ft=music&client=kt&pn=0&rn=10&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1&mobi=1",
+            url_encode(&kw)
         );
-        let Some((200, body)) = http_get("search.kuwo.cn", &search_path, "", cancel, deadline)
-        else {
-            continue;
-        };
-        let normalized = normalize_single_quoted_json(&String::from_utf8_lossy(&body));
-        let Ok(json) = serde_json::from_str::<Value>(&normalized) else {
-            continue;
-        };
-        let Some(list) = json.get("abslist").and_then(|v| v.as_array()) else {
-            continue;
-        };
+        let Some((200, body)) = http_get("search.kuwo.cn", &search_path, "", cancel, deadline) else { continue };
+        let normalized = normalize_single_quoted_json(&String::from_utf8_lossy(strip_utf8_bom_bytes(&body)));
+        let Ok(resp) = serde_json::from_str::<KuwoSearchResp>(&normalized) else { continue };
 
         let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
-        for item in list.iter().take(10) {
-            let raw_rid = item
-                .get("MUSICRID")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+        for item in resp.abslist.0.into_iter().take(10) {
+            let raw_rid = item.musicrid.as_deref().unwrap_or("");
             let rid = raw_rid.strip_prefix("MUSIC_").unwrap_or(raw_rid).trim();
-            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let title = decode_basic_entities(
-                item.get("SONGNAME")
-                    .or_else(|| item.get("NAME"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            );
-            let artist = decode_kuwo_artist(
-                item.get("ARTIST")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            );
-            let album = decode_basic_entities(
-                item.get("ALBUM").and_then(|v| v.as_str()).unwrap_or(""),
-            );
-            let duration_secs = item
-                .get("DURATION")
-                .and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                })
-                .filter(|&d| d > 1.0);
-            let meta = CandidateMeta {
-                title: title.clone(),
-                artist: artist.clone(),
-                album,
-                duration_secs,
-            };
-            let Some(score) = score_candidate(query, &meta) else {
-                continue;
-            };
+            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) { continue; }
+            let title = decode_basic_entities(item.songname.as_deref().or(item.name.as_deref()).unwrap_or(""));
+            let artist = decode_kuwo_artist(item.artist.as_deref().unwrap_or(""));
+            let album = decode_basic_entities(item.album.as_deref().unwrap_or(""));
+            let duration_secs = item.duration.0.filter(|&d| d > 1.0);
+            let meta = CandidateMeta { title: title.clone(), artist: artist.clone(), album, duration_secs };
+            let Some(score) = score_candidate(query, &meta) else { continue };
             ranked.push((score, rid.to_string(), duration_secs, title, artist));
         }
-        ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
 
-        let mut tried_this_kw = 0usize;
-        for (meta_score, rid, duration_secs, title, artist) in ranked {
-            if tried_this_kw >= 3 {
-                break;
-            }
-            if !tried_rids.insert(rid.clone()) {
-                continue;
-            }
-            tried_this_kw += 1;
-
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let top = take_top_n_dedup(ranked, 3, |r| r.0, |r| tried_rids.insert(r.1.clone()));
+        for (meta_score, rid, duration_secs, title, artist) in top {
+            if is_expired(cancel, deadline) {
                 return None;
             }
             let lrc_path = format!("/newh5/singles/songinfoandlrc?musicId={rid}&httpsStatus=1");
-            let Some((200, lrc_body)) = http_get("m.kuwo.cn", &lrc_path, "", cancel, deadline) else {
-                continue;
-            };
-            let Ok(lrc_json) = serde_json::from_slice::<Value>(&lrc_body) else {
-                continue;
-            };
-            let Some(lrclist) = lrc_json.pointer("/data/lrclist").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            let mut raw_entries: Vec<(f64, String)> = Vec::with_capacity(lrclist.len());
-            for row in lrclist {
-                let Some(t_secs) = row
-                    .get("time")
-                    .and_then(|v| {
-                        v.as_f64()
-                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                    })
-                    .filter(|t| t.is_finite() && *t >= 0.0)
-                else {
-                    continue;
-                };
-                let text = clean_lyric_body(&decode_basic_entities(
-                    row.get("lineLyric")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                ));
-                raw_entries.push((t_secs, text));
-            }
-            let lines = finalize_lyric_lines(raw_entries);
-            let Some(quality) = evaluate_lyric_quality(&lines) else {
-                continue;
-            };
-            let api_dur = lrc_json
-                .pointer("/data/songinfo/duration")
-                .and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            let Some((200, lrc_body)) = http_get("m.kuwo.cn", &lrc_path, "", cancel, deadline) else { continue };
+            let Some(KuwoLyricResp { data: LossyObj(Some(data)) }) = parse_json::<KuwoLyricResp>(&lrc_body) else { continue };
+            if data.lrclist.0.is_empty() { continue; }
+            let raw_entries: Vec<(f64, String)> = data
+                .lrclist
+                .0
+                .into_iter()
+                .filter_map(|row| {
+                    let t = row.time.0.filter(|t| t.is_finite() && *t >= 0.0)?;
+                    let text = clean_lyric_body(&decode_basic_entities(row.line_lyric.as_deref().unwrap_or("")));
+                    Some((t, text))
                 })
-                .filter(|&d| d > 1.0);
-            let fallback_dur = lines.last().map(|l| l.time_secs + 5.0);
-            return Some(SourceMatch {
-                source: LyricSource::Kuwo,
-                score: meta_score + quality,
-                lines,
-                duration_secs: duration_secs.or(api_dur).or(fallback_dur),
-                matched_title: title,
-                matched_artist: artist,
-            });
+                .collect();
+            let lines = parse_kuwo_lrclist(raw_entries);
+            let api_dur = data.songinfo.0.and_then(|s| s.duration.0).filter(|&d| d > 1.0);
+            if let Some(matched) = finish_match_lines(LyricSource::Kuwo, meta_score, lines, duration_secs.or(api_dur), title, artist) {
+                return Some(matched);
+            }
         }
     }
     None
 }
 
+fn looks_like_foreign_lyric(s: &str) -> bool {
+    has_kana_or_hangul(s) || (!has_cjk_ideograph(s) && s.chars().any(|c| c.is_alphabetic()))
+}
+
+fn is_kuwo_shifted_bilingual(entries: &[(f64, String)], groups: &[(usize, usize)]) -> bool {
+    let (mut pair_count, mut leading_blank_foreign) = (0usize, 0usize);
+    let (mut trans_before_foreign, mut foreign_before_trans) = (0usize, 0usize);
+
+    for &(start, end) in groups {
+        if end - start < 2 {
+            continue;
+        }
+        let slice = &entries[start..end];
+        if slice.iter().all(|(_, s)| is_non_lyric_placeholder(s) || is_credit_line(s)) {
+            continue;
+        }
+        pair_count += 1;
+        let a = slice[0].1.trim();
+        let last_non_empty = slice[1..]
+            .iter()
+            .rev()
+            .map(|(_, s)| s.trim())
+            .find(|s| !is_non_lyric_placeholder(s));
+        let Some(b) = last_non_empty else { continue };
+
+        if is_non_lyric_placeholder(a) {
+            if looks_like_foreign_lyric(b) {
+                leading_blank_foreign += 1;
+            }
+            continue;
+        }
+        // 3 行组如 [罗马音, 上句中文译文, 本句外语原文]：检查原文前是否含纯中文译文
+        let has_zh_before = slice[..slice.len() - 1]
+            .iter()
+            .any(|(_, s)| !is_non_lyric_placeholder(s) && is_pure_zh(s.trim()));
+        if has_zh_before && looks_like_foreign_lyric(b) {
+            trans_before_foreign += 1;
+        } else if looks_like_foreign_lyric(a) && is_pure_zh(b) {
+            foreign_before_trans += 1;
+        }
+    }
+
+    // 必须具备正向错位双语证据且压倒反向同位，杜绝纯中文清屏空行歌与正常同位双语误判
+    if trans_before_foreign < 2 || trans_before_foreign <= foreign_before_trans * 2 {
+        return false;
+    }
+    if trans_before_foreign * 3 >= pair_count {
+        return true;
+    }
+    let first_single = groups.first().is_some_and(|&(s, e)| e - s == 1);
+    let last_single = groups.last().is_some_and(|&(s, e)| e - s == 1);
+    pair_count >= 3 && (leading_blank_foreign >= 1 || (first_single && last_single))
+}
+
+fn parse_kuwo_lrclist(mut raw_entries: Vec<(f64, String)>) -> Vec<LyricLine> {
+    raw_entries.retain(|(t, _)| t.is_finite() && *t >= 0.0);
+    if raw_entries.is_empty() {
+        return Vec::new();
+    }
+    raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut groups: Vec<(usize, usize)> = Vec::with_capacity(raw_entries.len());
+    let mut start = 0usize;
+    while start < raw_entries.len() {
+        let base_ts = raw_entries[start].0;
+        let mut end = start + 1;
+        while end < raw_entries.len() && (raw_entries[end].0 - base_ts).abs() < 0.005 {
+            end += 1;
+        }
+        groups.push((start, end));
+        start = end;
+    }
+
+    if !is_kuwo_shifted_bilingual(&raw_entries, &groups) {
+        return finalize_sorted_timed_lines(raw_entries);
+    }
+
+    // 酷我双语 lrclist 将上一句译文放在下一句时间戳首位、原文紧随其后，并常以尾行单条译文收束
+    let (mut first_zh, mut second_zh, mut both_count) = (0usize, 0usize, 0usize);
+    for &(s, e) in &groups {
+        if e - s >= 2 {
+            let a = raw_entries[s].1.trim();
+            let b = raw_entries[e - 1].1.trim();
+            if !is_non_lyric_placeholder(a) && !is_non_lyric_placeholder(b) {
+                both_count += 1;
+                if is_pure_zh(a) { first_zh += 1; }
+                if is_pure_zh(b) { second_zh += 1; }
+            }
+        }
+    }
+    let trans_mostly_zh = both_count >= 2 && first_zh * 2 > both_count && first_zh > second_zh;
+
+    // 跳过末尾纯空行与尾部翻译/版权署名行，定位真正的末句收尾槽位
+    let last_substantive_idx = groups
+        .iter()
+        .rposition(|&(s, e)| {
+            raw_entries[s..e]
+                .iter()
+                .any(|(_, t)| !is_non_lyric_placeholder(t) && !is_credit_line(t))
+        })
+        .unwrap_or(groups.len() - 1);
+
+    let mut lines: Vec<LyricLine> = Vec::with_capacity(groups.len());
+    let mut pending_empty_ts: Option<f64> = None;
+
+    let attach_prev = |lines: &mut Vec<LyricLine>, raw: String| {
+        let tr = raw.trim();
+        if !is_non_lyric_placeholder(tr) && !is_credit_line(tr) {
+            if let Some(prev) = lines.last_mut() {
+                if prev.translation.is_none() && !prev.text.eq_ignore_ascii_case(tr) {
+                    prev.translation = Some(into_trimmed_string(raw));
+                }
+            }
+        }
+    };
+
+    for (idx, &(s, e)) in groups.iter().enumerate() {
+        let ts = raw_entries[s].0;
+        let len = e - s;
+        let orig = if len >= 2 {
+            // 优先选最后一个非空外语（或最后一个非空项）为本句原文，其前方优先选纯中文附挂上一句译文
+            let orig_pos = (s + 1..e)
+                .rev()
+                .find(|&i| !is_non_lyric_placeholder(&raw_entries[i].1) && looks_like_foreign_lyric(&raw_entries[i].1))
+                .or_else(|| (s + 1..e).rev().find(|&i| !is_non_lyric_placeholder(&raw_entries[i].1)));
+            let trans_end = orig_pos.unwrap_or(e);
+            let trans_pos = (s..trans_end)
+                .find(|&i| !is_non_lyric_placeholder(&raw_entries[i].1) && !is_credit_line(&raw_entries[i].1) && is_pure_zh(&raw_entries[i].1))
+                .or_else(|| (s..trans_end).find(|&i| !is_non_lyric_placeholder(&raw_entries[i].1) && !is_credit_line(&raw_entries[i].1)));
+            if let Some(tp) = trans_pos {
+                attach_prev(&mut lines, std::mem::take(&mut raw_entries[tp].1));
+            }
+            orig_pos.map(|op| std::mem::take(&mut raw_entries[op].1))
+        } else {
+            let single = std::mem::take(&mut raw_entries[s].1);
+            let trimmed = single.trim();
+            if is_non_lyric_placeholder(trimmed) {
+                None
+            } else if idx > last_substantive_idx {
+                // 尾随版权/翻译署名行直接忽略，不抢占末句译文位置
+                continue;
+            } else {
+                let prev_needs_trans = pending_empty_ts.is_none()
+                    && lines
+                        .last()
+                        .is_some_and(|p| p.translation.is_none() && !is_credit_line(&p.text));
+                let is_tail_trans = idx == last_substantive_idx && prev_needs_trans;
+                let is_mid_closing_trans = idx < last_substantive_idx
+                    && prev_needs_trans
+                    && trans_mostly_zh
+                    && is_pure_zh(trimmed)
+                    && !is_credit_line(trimmed)
+                    && lines.last().is_some_and(|p| looks_like_foreign_lyric(&p.text));
+                if is_tail_trans || is_mid_closing_trans {
+                    attach_prev(&mut lines, single);
+                    continue;
+                }
+                Some(single)
+            }
+        };
+
+        let Some(body) = orig else {
+            let same_ts_as_prev = lines.last().is_some_and(|p| (ts - p.time_secs).abs() < 0.005);
+            if !same_ts_as_prev && pending_empty_ts.is_none() && !lines.is_empty() {
+                pending_empty_ts = Some(ts);
+            }
+            continue;
+        };
+        if let Some(empty_ts) = pending_empty_ts.take() {
+            if ts - empty_ts >= 4.5 {
+                if let Some(prev) = lines.last_mut() {
+                    prev.explicit_interlude_after = true;
+                }
+            }
+        }
+        lines.push(LyricLine {
+            time_secs: ts,
+            text: into_trimmed_string(body),
+            translation: None,
+            explicit_interlude_after: false,
+            words: Vec::new(),
+        });
+    }
+
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// 编码与字符串解码辅助
+// ---------------------------------------------------------------------------
+
 fn strip_em_tags(s: &str) -> String {
+    if !s.contains('<') {
+        return s.trim().to_string();
+    }
     s.replace("<em>", "")
         .replace("</em>", "")
         .replace("<EM>", "")
@@ -1089,47 +1265,10 @@ fn strip_em_tags(s: &str) -> String {
         .to_string()
 }
 
-fn clean_lyric_body(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn finalize_lyric_lines(mut raw_entries: Vec<(f64, String)>) -> Vec<LyricLine> {
-    raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len());
-    let mut saw_blank_gap = false;
-    for (time_secs, text) in raw_entries {
-        if !time_secs.is_finite() || time_secs < 0.0 {
-            continue;
-        }
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed == "//" {
-            if !lines.is_empty() {
-                saw_blank_gap = true;
-            }
-            continue;
-        }
-        if let Some(prev) = lines.last_mut() {
-            if (time_secs - prev.time_secs).abs() < 0.005 {
-                saw_blank_gap = false;
-                continue;
-            }
-            if saw_blank_gap && (time_secs - prev.time_secs) >= 4.5 {
-                prev.explicit_interlude_after = true;
-            }
-        }
-        saw_blank_gap = false;
-        lines.push(LyricLine {
-            time_secs,
-            text: trimmed.to_string(),
-            explicit_interlude_after: false,
-            words: Vec::new(),
-            translation: None,
-        });
-    }
-    lines
-}
-
 fn decode_basic_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.trim().to_string();
+    }
     unescape_lrc_entities(s)
         .replace("&nbsp;", " ")
         .replace("&lt;", "<")
@@ -1143,64 +1282,41 @@ fn decode_kuwo_artist(raw: &str) -> String {
     if !decoded.contains('&') {
         return decoded;
     }
-    decoded
-        .split('&')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ")
+    decoded.split('&').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / ")
 }
 
 fn normalize_single_quoted_json(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 64);
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    let (mut quote, mut escaped) = (None::<char>, false);
     for ch in raw.chars() {
-        if in_single {
+        if let Some(q) = quote {
             if escaped {
-                match ch {
-                    '\'' => out.push('\''),
-                    '"' => out.push_str("\\\""),
-                    '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => {
-                        out.push('\\');
-                        out.push(ch);
+                if q == '\'' {
+                    match ch {
+                        '\'' => out.push('\''),
+                        '"' => out.push_str("\\\""),
+                        '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => { out.push('\\'); out.push(ch); }
+                        other => out.push(other),
                     }
-                    other => out.push(other),
+                } else {
+                    out.push('\\');
+                    out.push(ch);
                 }
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '\'' {
-                in_single = false;
+            } else if ch == q {
+                quote = None;
                 out.push('"');
-            } else if ch == '"' {
+            } else if q == '\'' && ch == '"' {
                 out.push_str("\\\"");
             } else if (ch as u32) < 0x20 {
                 out.push(' ');
             } else {
                 out.push(ch);
             }
-        } else if in_double {
-            if escaped {
-                out.push('\\');
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-                out.push('"');
-            } else if (ch as u32) < 0x20 {
-                out.push(' ');
-            } else {
-                out.push(ch);
-            }
-        } else if ch == '\'' {
-            in_single = true;
-            out.push('"');
-        } else if ch == '"' {
-            in_double = true;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
             out.push('"');
         } else {
             out.push(ch);
@@ -1211,8 +1327,7 @@ fn normalize_single_quoted_json(raw: &str) -> String {
 
 fn decode_base64_utf8(input: &str) -> Option<String> {
     let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
+    let (mut acc, mut bits) = (0u32, 0u8);
     for b in input.bytes() {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
@@ -1230,8 +1345,14 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
             buf.push((acc >> bits) as u8);
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    Some(text.trim_start_matches('\u{feff}').to_string())
+    let mut s = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    if s.starts_with('\u{feff}') {
+        s.drain(..'\u{feff}'.len_utf8());
+    }
+    Some(s)
 }
 
 #[cfg(test)]
@@ -1241,15 +1362,80 @@ mod tests {
     #[test]
     fn decodes_base64_utf8_and_normalizes_kuwo_json() {
         assert_eq!(decode_base64_utf8("5Y2B5bm0").as_deref(), Some("十年"));
-        let raw = "{'abslist':[{'MUSICRID':'MUSIC_123','NAME':'Rock \"N\" Roll','ARTIST':'A'}]}";
-        let v: Value = serde_json::from_str(&normalize_single_quoted_json(raw)).unwrap();
-        assert_eq!(v["abslist"][0]["MUSICRID"], "MUSIC_123");
-        assert_eq!(v["abslist"][0]["NAME"], "Rock \"N\" Roll");
+        assert_eq!(decode_base64_utf8("77u/5Y2B5bm0").as_deref(), Some("十年"));
 
+        let raw = "{'abslist':[{'MUSICRID':'MUSIC_123','NAME':'Rock \"N\" Roll','ARTIST':'A','DURATION':'215'}]}";
+        let normalized = normalize_single_quoted_json(raw);
+        let parsed: KuwoSearchResp = serde_json::from_str(&normalized).unwrap();
+        assert_eq!(parsed.abslist.0[0].musicrid.as_deref(), Some("MUSIC_123"));
+        assert_eq!(parsed.abslist.0[0].name.as_deref(), Some("Rock \"N\" Roll"));
+        assert_eq!(parsed.abslist.0[0].duration.0, Some(215.0));
+
+        #[derive(Deserialize)]
+        struct TestKuwo { abslist: Vec<TestKuwoRow> }
+        #[derive(Deserialize)]
+        struct TestKuwoRow {
+            #[serde(rename = "NAME")] name: String,
+            #[serde(rename = "DESC")] desc: String,
+        }
         let double_quoted = r#"{"abslist":[{"NAME":"Don't Stop","DESC":"Say \"Hi\" 'ok'"}]}"#;
-        let v2: Value = serde_json::from_str(&normalize_single_quoted_json(double_quoted)).unwrap();
-        assert_eq!(v2["abslist"][0]["NAME"], "Don't Stop");
-        assert_eq!(v2["abslist"][0]["DESC"], "Say \"Hi\" 'ok'");
+        let v2: TestKuwo = serde_json::from_str(&normalize_single_quoted_json(double_quoted)).unwrap();
+        assert_eq!(v2.abslist[0].name, "Don't Stop");
+        assert_eq!(v2.abslist[0].desc, "Say \"Hi\" 'ok'");
+    }
+
+    #[test]
+    fn typed_deserializers_handle_mixed_types_and_qq_non_wbw_attaches_translation() {
+        let vkeys_qq = r#"{"data":[{"id":"42","mid":"001abc","song":"晴天","singer":"周杰伦","album":null,"interval":"4分29秒"}]}"#.as_bytes();
+        let resp: VkeysSearchResp = serde_json::from_slice(vkeys_qq).unwrap();
+        assert_eq!(resp.data.0[0].id.0, Some(42));
+        assert_eq!(resp.data.0[0].interval.0, Some(269.0));
+        assert!(matches!(resp.data.0[0].song.0, Some(Cow::Borrowed("晴天"))));
+
+        let vkeys_lrc = r#"{"data":{"lrc":"[00:10.00]Hello world\n[00:15.00]Second line\n[00:20.00]Third line","trans":"[00:10.00]你好世界\n[00:15.00]第二行"}}"#.as_bytes();
+        let lrc_resp: VkeysLyricResp = parse_json(vkeys_lrc).unwrap();
+        let data = lrc_resp.data.0.unwrap();
+        let meta = CandidateMeta { title: "Hello".into(), artist: "Singer".into(), album: String::new(), duration_secs: Some(180.0) };
+        let matched = try_finish_yrc_or_lrc(
+            LyricSource::QqMusic, 80, &meta, false, None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(), None,
+        )
+        .expect("should match non-wbw qq lrc with translation");
+        assert_eq!(matched.lines[0].translation.as_deref(), Some("你好世界"));
+        assert_eq!(matched.lines[1].translation.as_deref(), Some("第二行"));
+
+        let bad_resp: VkeysSearchResp = serde_json::from_slice(br#"{"data":""}"#).unwrap();
+        assert!(bad_resp.data.0.is_empty());
+
+        let ne_mixed: NeLyricResp = serde_json::from_slice(
+            br#"{"yrc":"","lrc":{"lyric":"[00:10.00]Line"},"tlyric":[],"ytlrc":null}"#,
+        )
+        .unwrap();
+        assert!(ne_mixed.yrc.0.is_none());
+        assert_eq!(ne_mixed.lrc.0.unwrap().lyric.as_deref(), Some("[00:10.00]Line"));
+        assert!(ne_mixed.tlyric.0.is_none());
+        assert!(ne_mixed.ytlrc.0.is_none());
+
+        // 单笔 null 或异常元素应被 LossyVec 静默跳过而非整包失败
+        let lrclib_mixed = br#"[null, "bad", {"trackName":"Ok","artistName":"Artist","syncedLyrics":"[00:10.00]Hi"}]"#;
+        let lrclib: LossyVec<LrcLibItem> = parse_json(lrclib_mixed).unwrap();
+        assert_eq!(lrclib.0.len(), 1);
+        assert_eq!(lrclib.0[0].track_name.as_deref(), Some("Ok"));
+
+        // 带 UTF-8 BOM 的顶层 JSON 与非对象字段应安全解析
+        let bom_resp = b"\xEF\xBB\xBF{\"data\":[]}";
+        assert!(parse_json::<VkeysLyricResp>(bom_resp).unwrap().data.0.is_none());
+
+        // OptInterval 应拦截 "inf"/"NaN"，OptI64 应拦截超大浮点防止饱和为 i64::MAX
+        let bad_nums = br#"{"id":1e30,"interval":"inf"}"#;
+        let song: VkeysSong = parse_json(bad_nums).unwrap();
+        assert_eq!(song.id.0, None);
+        assert_eq!(song.interval.0, None);
+        let neg_overflow: VkeysSong = parse_json(br#"{"id":-1e30,"interval":"NaN"}"#).unwrap();
+        assert_eq!(neg_overflow.id.0, None);
+        assert_eq!(neg_overflow.interval.0, None);
+        let ok_float: VkeysSong = parse_json(br#"{"id":-42.0,"interval":"123.5"}"#).unwrap();
+        assert_eq!(ok_float.id.0, Some(-42));
+        assert_eq!(ok_float.interval.0, Some(123.5));
     }
 
     #[test]
@@ -1257,17 +1443,13 @@ mod tests {
         assert_eq!(decode_kuwo_artist("周杰伦&amp;费玉清"), "周杰伦 / 费玉清");
         assert_eq!(decode_kuwo_artist("Guns N&#39; Roses"), "Guns N' Roses");
         assert_eq!(decode_kuwo_artist("Simon &amp; Garfunkel"), "Simon / Garfunkel");
+        assert_eq!(strip_em_tags("  晴天  "), "晴天");
+        assert_eq!(strip_em_tags("<em>晴天</em>"), "晴天");
     }
 
     #[test]
     fn includes_alt_pair_in_cn_keywords_and_lrclib_paths() {
-        let q_pipe = crate::lyrics::scoring::build_track_query_for_app(
-            "chrome.exe",
-            "薛之谦｜租购",
-            "",
-            "",
-            258.0,
-        );
+        let q_pipe = crate::lyrics::scoring::build_track_query_for_app("chrome.exe", "薛之谦｜租购", "", "", 258.0);
         let cn_keys = search_keywords_cn(&q_pipe);
         assert!(cn_keys.iter().any(|k| k == "薛之谦 租购"));
         assert!(cn_keys.iter().any(|k| k == "租购 薛之谦"));
@@ -1286,7 +1468,7 @@ mod tests {
 
     #[test]
     fn kuwo_shared_finalize_sorts_before_marking_interlude() {
-        let lines = finalize_lyric_lines(vec![
+        let lines = parse_kuwo_lrclist(vec![
             (30.0, clean_lyric_body("副歌\n第一句")),
             (10.0, clean_lyric_body("主歌第一句")),
             (12.0, String::new()),
@@ -1294,8 +1476,172 @@ mod tests {
         ]);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "主歌第一句");
+        assert_eq!(lines[0].translation.as_deref(), Some("同時間譯文"));
         assert!(lines[0].explicit_interlude_after);
         assert_eq!(lines[1].text, "副歌 第一句");
+    }
+
+    #[test]
+    fn kuwo_shifted_bilingual_restores_original_and_aligns_translations() {
+        // 复现酷我真实外语歌 lrclist 结构（Fearless / 夜に駆ける）：上一句译文位于下一句时间戳首位
+        let lines = parse_kuwo_lrclist(vec![
+            (0.0, "Fearless - Taylor Swift".into()),
+            (5.08, String::new()),
+            (5.08, "Lyrics by：Taylor Swift".into()),
+            (20.35, String::new()),
+            (20.35, "There's something 'bout the way".into()),
+            (25.46, "雨后的街道散发着别样的魅力".into()),
+            (25.46, "There's a glow off the pavement".into()),
+            (30.26, "人行道上映射出微光".into()),
+            (30.26, "Oh yeah".into()),
+            (35.0, String::new()),
+            (35.0, "We're driving down the road".into()),
+            (40.0, "沿着小道缓缓驶过".into()),
+        ]);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[2].text, "There's something 'bout the way");
+        assert_eq!(lines[2].translation.as_deref(), Some("雨后的街道散发着别样的魅力"));
+        assert_eq!(lines[3].text, "There's a glow off the pavement");
+        assert_eq!(lines[3].translation.as_deref(), Some("人行道上映射出微光"));
+        assert_eq!(lines[4].text, "Oh yeah");
+        assert_eq!(lines[4].translation, None);
+        assert_eq!(lines[5].text, "We're driving down the road");
+        assert_eq!(lines[5].translation.as_deref(), Some("沿着小道缓缓驶过"));
+
+        // 无 credit 行的日语错位双语也应正确识别并还原末句译文
+        let jp = parse_kuwo_lrclist(vec![
+            (1.8, "沈むように溶けてゆくように".into()),
+            (9.2, "像是沉溺溶化一般".into()),
+            (9.2, "二人だけの空が広がる夜に".into()),
+            (31.58, "在只有你我二人的广阔夜空之下".into()),
+            (31.58, "「さよなら」だけだった".into()),
+            (34.29, "你只留下了一句「再见了」".into()),
+            (34.29, "二人今 夜に駆け出していく".into()),
+            (40.0, "两人现在 向夜晚飞奔而去".into()),
+        ]);
+        assert_eq!(jp.len(), 4);
+        assert_eq!(jp[0].text, "沈むように溶けてゆくように");
+        assert_eq!(jp[0].translation.as_deref(), Some("像是沉溺溶化一般"));
+        assert_eq!(jp[3].text, "二人今 夜に駆け出していく");
+        assert_eq!(jp[3].translation.as_deref(), Some("两人现在 向夜晚飞奔而去"));
+    }
+
+    #[test]
+    fn kuwo_monolingual_blank_clears_and_inline_bilingual_not_misdetected_as_shifted() {
+        // 纯中文歌带多组同时间戳清屏空行，不得误判错位且不得吞掉最后一句主歌词
+        let cn = parse_kuwo_lrclist(vec![
+            (10.0, String::new()),
+            (10.0, "故事的小黄花".into()),
+            (15.0, String::new()),
+            (15.0, "从出生那年就飘着".into()),
+            (20.0, String::new()),
+            (20.0, "童年的荡秋千".into()),
+            (25.0, "随记忆一直晃到现在".into()),
+        ]);
+        assert_eq!(cn.len(), 4);
+        assert_eq!(cn[3].text, "随记忆一直晃到现在");
+        assert_eq!(cn[2].translation, None);
+
+        // 标准同位双语夹杂空行或 // 占位时，原文与译文不得反转
+        let inline = parse_kuwo_lrclist(vec![
+            (10.0, "Hello world".into()),
+            (10.0, "你好世界".into()),
+            (15.0, String::new()),
+            (15.0, "Second line".into()),
+            (20.0, "Third line".into()),
+            (20.0, "第三句".into()),
+            (25.0, "Fourth line".into()),
+            (25.0, "第四句".into()),
+        ]);
+        assert_eq!(inline.len(), 4);
+        assert_eq!(inline[0].text, "Hello world");
+        assert_eq!(inline[0].translation.as_deref(), Some("你好世界"));
+        assert_eq!(inline[2].text, "Third line");
+        assert_eq!(inline[2].translation.as_deref(), Some("第三句"));
+    }
+
+    #[test]
+    fn kuwo_shifted_bilingual_handles_multi_credit_tail_mid_interlude_and_triplets() {
+        // 开头双条同时间戳 credit + 三行组 + 中段单条收束译文 + 含假名尾译 + 尾部翻译署名与空行
+        let lines = parse_kuwo_lrclist(vec![
+            (0.0, "作词：A".into()),
+            (0.0, "作曲：B".into()),
+            (10.0, "沈むように溶けてゆくように".into()),
+            (15.0, "shizumu you ni".into()),
+            (15.0, "像是沉溺溶化一般".into()),
+            (15.0, "二人だけの空が広がる夜に".into()),
+            (20.0, "在只有你我二人的夜空之下".into()),
+            (20.0, "We keep running".into()),
+            (25.0, "我们继续奔跑".into()),
+            (40.0, "「さよなら」だけだった".into()),
+            (45.0, "你只留下「さよなら」".into()),
+            (48.0, "翻译：测试员".into()),
+            (50.0, String::new()),
+        ]);
+        assert_eq!(lines.len(), 5);
+        assert!(is_credit_line(&lines[0].text));
+        assert_eq!(lines[1].text, "沈むように溶けてゆくように");
+        assert_eq!(lines[1].translation.as_deref(), Some("像是沉溺溶化一般"));
+        assert_eq!(lines[2].text, "二人だけの空が広がる夜に");
+        assert_eq!(lines[2].translation.as_deref(), Some("在只有你我二人的夜空之下"));
+        assert_eq!(lines[3].text, "We keep running");
+        assert_eq!(lines[3].translation.as_deref(), Some("我们继续奔跑"));
+        assert!(!lines[3].explicit_interlude_after);
+        assert_eq!(lines[4].text, "「さよなら」だけだった");
+        assert_eq!(lines[4].translation.as_deref(), Some("你只留下「さよなら」"));
+
+        // 末组为 [末句译文, ""]（!last_single）也应正确挂上末句译文
+        let tail_blank_pair = parse_kuwo_lrclist(vec![
+            (10.0, "First line".into()),
+            (15.0, "第一句".into()),
+            (15.0, "Second line".into()),
+            (20.0, "第二句".into()),
+            (20.0, "Third line".into()),
+            (25.0, "第三句".into()),
+            (25.0, String::new()),
+        ]);
+        assert_eq!(tail_blank_pair.len(), 3);
+        assert_eq!(tail_blank_pair[2].text, "Third line");
+        assert_eq!(tail_blank_pair[2].translation.as_deref(), Some("第三句"));
+    }
+
+    #[test]
+    fn netease_yrc_prefers_ytlrc_when_tlyric_drifts_beyond_tolerance() {
+        let yrc = "\
+[20220,2280](20220,300,0)There's (20520,630,0)something\n\
+[25410,2700](25410,360,0)There's (25770,500,0)glow\n\
+[28110,2040](28110,180,0)You (28290,480,0)walk\n\
+[30500,1500](30500,300,0)Oh (30800,400,0)yeah\n\
+[33000,2000](33000,400,0)Fifth (33400,400,0)line";
+        // tlyric 第 3 句偏差 0.38s > 0.35s，且第 4 句有会跨句污染的邻近译文；ytlrc 覆盖 4/5 句且对第 4 句留白 //
+        let tlyric = "[00:20.550]第一句普通译文\n[00:25.566]第二句普通译文\n[00:28.490]第三句偏移译文\n[00:30.600]错误污染译文\n[00:33.000]第五句普通译文";
+        let ytlrc = "[00:20.220]第一句精准译文\n[00:25.410]第二句精准译文\n[00:28.110]第三句精准译文\n[00:30.500]//\n[00:33.000]第五句精准译文";
+        let meta = CandidateMeta { title: "Fearless".into(), artist: "Taylor Swift".into(), album: String::new(), duration_secs: Some(240.0) };
+        let matched = try_finish_yrc_or_lrc(
+            LyricSource::Netease, 80, &meta, true, Some(yrc), parse_netease_yrc, None, Some(tlyric), Some(ytlrc),
+        )
+        .expect("should match netease yrc with ytlrc");
+        assert_eq!(matched.lines.len(), 5);
+        assert_eq!(matched.lines[0].translation.as_deref(), Some("第一句精准译文"));
+        assert_eq!(matched.lines[2].translation.as_deref(), Some("第三句精准译文"));
+        assert_eq!(matched.lines[3].translation, None);
+        assert_eq!(matched.lines[4].translation.as_deref(), Some("第五句精准译文"));
+    }
+
+    #[test]
+    fn qq_direct_translation_backfill_helper_and_lrc_only_deserializer() {
+        let cn = parse_lrc("[00:10.00]故事的小黄花\n[00:15.00]从出生那年就飘着");
+        assert!(!needs_qq_translation_backfill(&cn));
+        let en_no_trans = parse_lrc("[00:10.00]There's something\n[00:15.00]There's a glow");
+        assert!(needs_qq_translation_backfill(&en_no_trans));
+        let en_with_trans = parse_lrc("[00:10.00]There's something\n[00:10.00]有些特别\n[00:15.00]There's a glow");
+        assert!(!needs_qq_translation_backfill(&en_with_trans));
+
+        let payload = r#"{"data":{"yrc":"[0,100]huge_ignored_yrc","lrc":"[00:10.00]Hello","trans":"[00:10.00]你好"}}"#.as_bytes();
+        let parsed: VkeysLrcOnlyResp = parse_json(payload).unwrap();
+        let data = parsed.data.0.unwrap();
+        assert_eq!(data.lrc.as_deref(), Some("[00:10.00]Hello"));
+        assert_eq!(data.trans.as_deref(), Some("[00:10.00]你好"));
     }
 
     #[test]
@@ -1311,14 +1657,7 @@ mod tests {
             let m = res.unwrap_or_else(|| panic!("{src:?} returned no synced lyrics ({ms}ms)"));
             eprintln!(
                 "[LIVE] {} -> score={} lines={} dur={:?} elapsed={}ms matched='{} - {}' first='{}'",
-                src.label_zh(),
-                m.score,
-                m.lines.len(),
-                m.duration_secs,
-                ms,
-                m.matched_title,
-                m.matched_artist,
-                m.lines[0].text
+                src.label_zh(), m.score, m.lines.len(), m.duration_secs, ms, m.matched_title, m.matched_artist, m.lines[0].text
             );
             assert!(m.lines.len() >= 10, "{src:?} too few lines");
             assert!(ms < 3000, "{src:?} too slow: {ms}ms");

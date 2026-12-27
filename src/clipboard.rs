@@ -156,12 +156,20 @@ impl ClipboardEntry {
 
     pub fn meta_label(&self) -> String {
         match &self.content {
-            ClipboardContent::Text { char_count, .. } => format!("{} 字", char_count),
+            ClipboardContent::Text { char_count, .. } => if crate::i18n::is_english() {
+                format!("{char_count} ch")
+            } else {
+                format!("{} 字", char_count)
+            },
             ClipboardContent::Image { thumb, .. } => {
                 if let Some(t) = thumb {
-                    format!("图片 {}×{}", t.orig_width, t.orig_height)
+                    if crate::i18n::is_english() {
+                        format!("Img {}×{}", t.orig_width, t.orig_height)
+                    } else {
+                        format!("图片 {}×{}", t.orig_width, t.orig_height)
+                    }
                 } else {
-                    "图片".to_string()
+                    crate::i18n::pick("图片", "Image").to_string()
                 }
             }
         }
@@ -573,9 +581,13 @@ impl ClipboardStore {
 
 fn image_label(thumb: Option<&ClipboardThumb>) -> String {
     if let Some(t) = thumb {
-        format!("图片 {}×{}", t.orig_width, t.orig_height)
+        if crate::i18n::is_english() {
+            format!("Img {}×{}", t.orig_width, t.orig_height)
+        } else {
+            format!("图片 {}×{}", t.orig_width, t.orig_height)
+        }
     } else {
-        "图片".to_string()
+        crate::i18n::pick("图片", "Image").to_string()
     }
 }
 
@@ -586,8 +598,9 @@ where
 {
     let handle = std::thread::Builder::new()
         .name("wac-clip-mta".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
+            crate::logger::ensure_thread_stack_guarantee();
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let out = f();
             if hr.is_ok() {
@@ -808,7 +821,8 @@ fn read_stream_ref_bytes(stream_ref: &RandomAccessStreamReference) -> Option<Vec
         .ok()?
         .get()
         .ok()?;
-    let len = filled.Length().ok()? as usize;
+    let cap = filled.Capacity().ok()? as usize;
+    let len = (filled.Length().ok()? as usize).min(cap);
     if len == 0 {
         return None;
     }

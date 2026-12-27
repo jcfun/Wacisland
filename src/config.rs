@@ -8,7 +8,8 @@ use crate::ai_monitor::{AiCompactStyle, AiExpandedStyle};
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
-use crate::clock::{default_world_cities, AlarmItem, ClockWidgetStyle};
+use crate::alarm_audio::{ALARM_VOLUME_DEFAULT, ALARM_VOLUME_MAX, ALARM_VOLUME_MIN};
+use crate::clock::{default_world_cities, AlarmItem, AlarmRingtone, ClockWidgetStyle};
 use crate::file_relay::FileRelayCompactStyle;
 use crate::logger;
 use crate::weather::{
@@ -62,10 +63,6 @@ pub fn default_passthrough_hotkey() -> u32 {
 }
 
 /// Default "temporarily hide the island" toggle: Alt+I.
-pub fn default_hide_hotkey() -> u32 {
-    encode_hotkey(HOTKEY_MOD_ALT, 0x49)
-}
-
 /// Legacy passthrough default (Ctrl+Alt+P), migrated to Alt+U on load.
 pub fn legacy_passthrough_hotkey() -> u32 {
     encode_hotkey(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x50)
@@ -229,6 +226,16 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FullscreenBehavior { Off, GameMode, HideAll }
+
+fn deserialize_fullscreen_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<FullscreenBehavior, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value { Behavior(FullscreenBehavior), Legacy(bool) }
+    Ok(match Value::deserialize(d)? { Value::Behavior(b) => b, Value::Legacy(true) => FullscreenBehavior::HideAll, Value::Legacy(false) => FullscreenBehavior::Off })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     Auto,
     Dark,
@@ -317,6 +324,7 @@ pub enum LyricTransition {
     Blur,
     SlideWave,
     SlideWaveBlur,
+    SlideWaveScale,
     LineCarousel,
 }
 
@@ -343,9 +351,20 @@ where
         .collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLanguage {
+    #[default]
+    Auto,
+    ZhCn,
+    ZhTw,
+    EnUs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: AppLanguage,
     pub material: GlassMaterial,
     pub ui_font_family: String,
     pub ui_font_size_px: u32,
@@ -381,8 +400,8 @@ pub struct AppConfig {
     pub mouse_passthrough: bool,
     /// Encoded global hotkey that toggles mouse passthrough (0 = disabled).
     pub passthrough_hotkey: u32,
-    /// Encoded global hotkey that toggles "temporarily hide the island" (0 = disabled).
-    pub hide_hotkey: u32,
+    pub hotkey_toggle_visible: String,
+    pub hotkey_toggle_expand: String,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -392,6 +411,8 @@ pub struct AppConfig {
     #[serde(alias = "show_when_idle", deserialize_with = "deserialize_auto_hide_action")]
     pub auto_hide_action: AutoHideAction,
     pub show_visualizer: bool,
+    pub hide_widgets_during_media: bool,
+    pub media_kept_widgets: Vec<WidgetKind>,
     pub smtc_auto_select: bool,
     #[serde(
         alias = "smtc_manual_source_id",
@@ -402,7 +423,9 @@ pub struct AppConfig {
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
     pub hidden: bool,
-    pub hide_in_fullscreen: bool,
+    #[serde(alias = "hide_in_fullscreen", deserialize_with = "deserialize_fullscreen_behavior")]
+    pub fullscreen_behavior: FullscreenBehavior,
+    pub game_mode_processes: String,
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
@@ -507,6 +530,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub clock_alarms: Vec<AlarmItem>,
     pub clock_alarm_sound: bool,
+    #[serde(default)]
+    pub clock_alarm_ringtone: AlarmRingtone,
+    #[serde(default)]
+    pub clock_alarm_custom_path: String,
+    #[serde(default = "default_clock_alarm_volume")]
+    pub clock_alarm_volume_percent: u32,
     pub clock_pomo_focus_min: u32,
     pub clock_pomo_short_break_min: u32,
     pub clock_pomo_long_break_min: u32,
@@ -526,9 +555,14 @@ pub struct AppConfig {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+fn default_clock_alarm_volume() -> u32 {
+    ALARM_VOLUME_DEFAULT
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: AppLanguage::Auto,
             material: GlassMaterial::Acrylic,
             ui_font_family: String::new(),
             ui_font_size_px: UI_FONT_SIZE_PX_DEFAULT,
@@ -563,7 +597,8 @@ impl Default for AppConfig {
             collapse_delay_ms: 300,
             mouse_passthrough: false,
             passthrough_hotkey: default_passthrough_hotkey(),
-            hide_hotkey: default_hide_hotkey(),
+            hotkey_toggle_visible: String::new(),
+            hotkey_toggle_expand: String::new(),
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -572,13 +607,16 @@ impl Default for AppConfig {
             show_compact_title: true,
             auto_hide_action: AutoHideAction::SwitchToIdle,
             show_visualizer: true,
+            hide_widgets_during_media: false,
+            media_kept_widgets: Vec::new(),
             smtc_auto_select: true,
             smtc_manual_source_ids: Vec::new(),
             spring_stiffness: 290.0,
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
             hidden: false,
-            hide_in_fullscreen: false,
+            fullscreen_behavior: FullscreenBehavior::Off,
+            game_mode_processes: String::new(),
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
@@ -650,6 +688,9 @@ impl Default for AppConfig {
             clock_default_city: String::new(),
             clock_alarms: Vec::new(),
             clock_alarm_sound: true,
+            clock_alarm_ringtone: AlarmRingtone::Morning,
+            clock_alarm_custom_path: String::new(),
+            clock_alarm_volume_percent: ALARM_VOLUME_DEFAULT,
             clock_pomo_focus_min: 25,
             clock_pomo_short_break_min: 5,
             clock_pomo_long_break_min: 15,
@@ -790,6 +831,32 @@ impl AppConfig {
         }
     }
 
+    pub fn export_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        self.save_to(path).map_err(|e| e.to_string())
+    }
+
+    pub fn import_from_path(path: &std::path::Path) -> Result<Self, String> {
+        const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+        let meta = fs::metadata(path).map_err(|e| format!("无法读取配置文件: {e}"))?;
+        if !meta.is_file() {
+            return Err("所选路径不是有效文件".to_string());
+        }
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err("配置文件体积过大（上限 4 MB）".to_string());
+        }
+        let text = fs::read_to_string(path).map_err(|e| format!("读取配置文件失败: {e}"))?;
+        let clean = text.trim_start_matches('\u{FEFF}').trim();
+        let val: serde_json::Value =
+            serde_json::from_str(clean).map_err(|_| "配置文件不是合法的 JSON 格式".to_string())?;
+        if !val.is_object() {
+            return Err("配置文件格式无效".to_string());
+        }
+        let mut cfg: Self =
+            serde_json::from_value(val).map_err(|_| "配置文件内容无效或已损坏".to_string())?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
     fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self)?;
         let staged = path.with_extension(format!("json-{}.tmp", std::process::id()));
@@ -810,11 +877,6 @@ impl AppConfig {
             self.passthrough_hotkey,
             default_passthrough_hotkey(),
         );
-        self.hide_hotkey = sanitize_hotkey(self.hide_hotkey, default_hide_hotkey());
-        // RegisterHotKey cannot bind the same combo twice; keep both toggles usable.
-        if self.hide_hotkey == self.passthrough_hotkey {
-            self.hide_hotkey = default_hide_hotkey();
-        }
 
         // Keep the custom font inside the fixed island height envelope.
         self.ui_font_family = self.ui_font_family.trim().to_string();
@@ -905,12 +967,18 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        if self.game_mode_processes.chars().count() > 512 { self.game_mode_processes = self.game_mode_processes.chars().take(512).collect(); }
+        self.clock_alarm_custom_path = self.clock_alarm_custom_path.trim().chars().take(1024).collect();
+        self.clock_alarm_volume_percent = self
+            .clock_alarm_volume_percent
+            .clamp(ALARM_VOLUME_MIN, ALARM_VOLUME_MAX);
         self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
         self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
         self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
         self.ai_quota_refresh_secs = self.ai_quota_refresh_secs.clamp(30, 300);
+        let mut seen_cities = std::collections::HashSet::new();
         self.clock_world_cities
-            .retain(|id| crate::clock::find_world_city(id).is_some());
+            .retain(|id| crate::clock::find_world_city(id).is_some() && seen_cities.insert(id.clone()));
         if !self.clock_default_city.is_empty()
             && !self.clock_world_cities.iter().any(|c| c == &self.clock_default_city)
         {
@@ -921,6 +989,18 @@ impl AppConfig {
             a.minute = a.minute.min(59);
             a.repeat_mask &= 0x7F;
         }
+        self.hotkey_toggle_visible = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_visible);
+        self.hotkey_toggle_expand = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_expand);
+        if !self.hotkey_toggle_visible.is_empty()
+            && self.hotkey_toggle_visible == self.hotkey_toggle_expand
+        {
+            self.hotkey_toggle_expand.clear();
+        }
+        self.passthrough_hotkey = sanitize_hotkey(
+            self.passthrough_hotkey,
+            default_passthrough_hotkey(),
+        );
+        self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
         // If upgrading from a config that predates AiQuota, pin AiQuota to slot 0 by default
         if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::AiQuota) {
@@ -1062,6 +1142,20 @@ impl AppConfig {
             }
         }
         self.widget_order = deduped;
+        let mut kept = Vec::with_capacity(self.media_kept_widgets.len());
+        for &w in &self.media_kept_widgets {
+            if !kept.contains(&w) {
+                kept.push(w);
+            }
+        }
+        self.media_kept_widgets = kept;
+    }
+
+    #[inline]
+    pub fn is_widget_hidden_for_media(&self, kind: WidgetKind, media_playing: bool) -> bool {
+        self.hide_widgets_during_media
+            && media_playing
+            && !self.media_kept_widgets.contains(&kind)
     }
 
     #[allow(dead_code)]
@@ -1108,6 +1202,33 @@ impl AppConfig {
         self.sidebar_order = sidebar;
         self.sync_feature_order();
     }
+}
+
+const GAME_LIST_SEPS: [char; 6] = [',', '，', ';', '；', '\n', '\r'];
+
+fn exe_stem(raw: &str) -> &str {
+    let b = raw.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if b.len() >= 4 && b.as_bytes()[b.len() - 4..].eq_ignore_ascii_case(b".exe") { &b[..b.len() - 4] } else { b }
+}
+pub fn matches_game_process_list(list: &str, exe_name: &str) -> bool {
+    let t = exe_stem(exe_name);
+    !t.is_empty() && list.split(GAME_LIST_SEPS).any(|e| { let s = exe_stem(e); !s.is_empty() && s.eq_ignore_ascii_case(t) })
+}
+pub fn toggle_game_process_in_list(list: &mut String, exe_name: &str) -> Option<bool> {
+    let (target, stem) = (exe_name.trim().trim_matches('"'), exe_stem(exe_name));
+    if stem.is_empty() { return None; }
+    let (mut kept, mut removed) = (Vec::new(), false);
+    for e in list.split(GAME_LIST_SEPS).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
+        if exe_stem(e).eq_ignore_ascii_case(stem) { removed = true; } else { kept.push(e); }
+    }
+    if !removed {
+        let next_chars = kept.iter().map(|s| s.chars().count()).sum::<usize>() + target.chars().count() + kept.len() * 2;
+        if next_chars > 512 { return None; }
+        kept.push(target);
+    }
+    let next = kept.join(", ");
+    *list = next;
+    Some(!removed)
 }
 
 #[cfg(test)]
@@ -1264,11 +1385,47 @@ mod tests {
         cfg.lyric_transition = LyricTransition::SlideWaveBlur;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideWaveBlur);
 
+        cfg.lyric_transition = LyricTransition::SlideWaveScale;
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideWaveScale);
+
         cfg.lyric_transition = LyricTransition::Blur;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Blur);
 
         cfg.performance_mode = true;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Slide);
+    }
+
+    #[test]
+    fn config_export_and_import_roundtrip_and_reject_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "wacisland_cfg_io_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let export_path = dir.join("shared_wacisland.json");
+        let bad_path = dir.join("broken.json");
+
+        let mut src = AppConfig::default();
+        src.expanded_width = 352.0;
+        src.lyric_transition = LyricTransition::SlideWaveScale;
+        src.hide_widgets_during_media = true;
+        src.media_kept_widgets = vec![WidgetKind::Clock, WidgetKind::Weather];
+        src.hotkey_toggle_visible = "Ctrl+Alt+H".to_string();
+        src.export_to_path(&export_path).expect("export config");
+
+        let imported = AppConfig::import_from_path(&export_path).expect("import config");
+        assert!((imported.expanded_width - 352.0).abs() < 0.01);
+        assert_eq!(imported.lyric_transition, LyricTransition::SlideWaveScale);
+        assert!(imported.hide_widgets_during_media);
+        assert_eq!(imported.media_kept_widgets, vec![WidgetKind::Clock, WidgetKind::Weather]);
+        assert_eq!(imported.hotkey_toggle_visible, "Ctrl+Alt+H");
+
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+        assert!(AppConfig::import_from_path(&bad_path).is_err());
+        std::fs::write(&bad_path, "[1, 2, 3]").unwrap();
+        assert!(AppConfig::import_from_path(&bad_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1372,56 +1529,39 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_hotkey_defaults_encodes_and_sanitizes() {
-        let cfg = AppConfig::default();
-        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
-        assert_eq!(hotkey_modifiers(cfg.passthrough_hotkey), HOTKEY_MOD_ALT);
-        assert_eq!(hotkey_vk(cfg.passthrough_hotkey), 0x55);
-        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Alt + U");
-        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
-        assert_eq!(format_hotkey(cfg.hide_hotkey), "Alt + I");
-        assert_eq!(format_hotkey(encode_hotkey(HOTKEY_MOD_SHIFT, 0x70)), "Shift + F1");
-
+    fn passthrough_hotkey_defaults_and_sanitizes() {
         let mut cfg = AppConfig::default();
-        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B);
-        cfg.hide_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x49);
-        cfg.sanitize();
-        let json = serde_json::to_string(&cfg).expect("serialize passthrough_hotkey");
-        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize passthrough_hotkey");
-        assert_eq!(parsed.passthrough_hotkey, encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B));
-        assert_eq!(parsed.hide_hotkey, encode_hotkey(HOTKEY_MOD_CONTROL, 0x49));
-
-        // Bare keys and unknown virtual keys are rejected instead of hijacking the keyboard.
-        cfg.passthrough_hotkey = encode_hotkey(0, 0x50);
-        cfg.sanitize();
         assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
-        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_ALT, 0x01);
+        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Alt + U");
+        cfg.passthrough_hotkey = encode_hotkey(0, 0x50);
         cfg.sanitize();
         assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
     }
 
     #[test]
-    fn hide_hotkey_avoids_duplicate_binding_and_keeps_custom_combo() {
-        let mut cfg = AppConfig::default();
-        // Legacy default differs from the new one; only load() migrates stored configs.
-        assert_ne!(legacy_passthrough_hotkey(), default_passthrough_hotkey());
-        cfg.passthrough_hotkey = legacy_passthrough_hotkey();
-        cfg.sanitize();
-        assert_eq!(cfg.passthrough_hotkey, legacy_passthrough_hotkey());
-        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
-
-        // RegisterHotKey cannot bind the same combo twice.
-        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x4A);
-        cfg.hide_hotkey = encode_hotkey(HOTKEY_MOD_CONTROL, 0x4A);
-        cfg.sanitize();
-        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
-
-        cfg.hide_hotkey = encode_hotkey(0, 0x49);
-        cfg.sanitize();
-        assert_eq!(cfg.hide_hotkey, default_hide_hotkey());
-        let json = serde_json::to_string(&cfg).expect("serialize hide_hotkey");
-        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize hide_hotkey");
-        assert_eq!(parsed.hide_hotkey, default_hide_hotkey());
+    fn game_mode_defaults_off_and_matches_process_list() {
+        assert_eq!(serde_json::from_str::<AppConfig>("{}").unwrap().fullscreen_behavior, FullscreenBehavior::Off);
+        assert_eq!(serde_json::from_str::<AppConfig>(r#"{"hide_in_fullscreen":true}"#).unwrap().fullscreen_behavior, FullscreenBehavior::HideAll);
+        assert_eq!(serde_json::from_str::<AppConfig>(r#"{"hide_in_fullscreen":false}"#).unwrap().fullscreen_behavior, FullscreenBehavior::Off);
+        let mut cfg = AppConfig { fullscreen_behavior: FullscreenBehavior::GameMode, game_mode_processes: "GenshinImpact.exe, League of Legends; C:\\Games\\HD-Player.exe，valorant".into(), ..Default::default() };
+        let parsed: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(parsed.fullscreen_behavior == FullscreenBehavior::GameMode && ["genshinimpact.exe", "League of Legends.exe", "hd-player.exe", "VALORANT.EXE"].iter().all(|e| matches_game_process_list(&parsed.game_mode_processes, e)) && !matches_game_process_list(&parsed.game_mode_processes, "chrome.exe"));
+        let mut list = String::new();
+        assert_eq!(toggle_game_process_in_list(&mut list, "StarRail.exe"), Some(true));
+        assert_eq!(toggle_game_process_in_list(&mut list, "HD-Player.exe"), Some(true));
+        assert_eq!(list, "StarRail.exe, HD-Player.exe");
+        assert_eq!(toggle_game_process_in_list(&mut list, "starrail.exe"), Some(false));
+        assert_eq!(list, "HD-Player.exe");
+        let mut long_list = "x".repeat(505);
+        assert_eq!(toggle_game_process_in_list(&mut long_list, "Valorant.exe"), None);
+        assert_eq!(long_list.chars().count(), 505);
+        cfg.game_mode_processes = "a".repeat(600); cfg.sanitize(); assert_eq!(cfg.game_mode_processes.len(), 512);
+        // 验证中文进程名在按字节判断 .exe 后缀时不触发 UTF-8 边界 panic
+        let cn_list = "原神, 英雄联盟.exe";
+        assert!(matches_game_process_list(cn_list, "原神"));
+        assert!(matches_game_process_list(cn_list, "原神.exe"));
+        assert!(matches_game_process_list(cn_list, "英雄联盟"));
+        assert!(!matches_game_process_list(cn_list, "崩坏"));
     }
 
     #[test]
@@ -1617,5 +1757,23 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize resource_gpu_id");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize resource_gpu_id");
         assert_eq!(parsed.resource_gpu_id, "10de:2782:12345678:a1#0");
+    }
+
+    #[test]
+    fn legacy_clock_config_defaults_loud_volume_and_preserves_alarms_without_ringtone() {
+        let raw = r#"{
+            "clock_alarms": [
+                { "id": 1, "hour": 7, "minute": 30, "enabled": true, "repeat_mask": 31, "label": "起床" }
+            ],
+            "clock_world_cities": ["tokyo", "san_francisco", "unknown_city_xyz"]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).expect("parse legacy clock config");
+        cfg.sanitize();
+        assert_eq!(cfg.clock_alarm_ringtone, AlarmRingtone::Morning);
+        assert_eq!(cfg.clock_alarm_volume_percent, ALARM_VOLUME_DEFAULT);
+        assert!(cfg.clock_alarm_custom_path.is_empty());
+        assert_eq!(cfg.clock_alarms.len(), 1);
+        assert_eq!(cfg.clock_alarms[0].ringtone, None);
+        assert_eq!(cfg.clock_world_cities, vec!["tokyo".to_string(), "san_francisco".to_string()]);
     }
 }

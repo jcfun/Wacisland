@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -141,6 +141,8 @@ impl BatterySnapshot {
 
 pub struct BatteryService {
     latest: Arc<Mutex<BatterySnapshot>>,
+    revision: Arc<AtomicU64>,
+    is_empty: Arc<AtomicBool>,
     in_flight: Arc<AtomicBool>,
     last_refresh: Option<Instant>,
     miss_counts: Arc<Mutex<HashMap<String, u8>>>,
@@ -156,25 +158,27 @@ impl BatteryService {
     pub fn new() -> Self {
         Self {
             latest: Arc::new(Mutex::new(BatterySnapshot::default())),
+            revision: Arc::new(AtomicU64::new(0)),
+            is_empty: Arc::new(AtomicBool::new(true)),
             in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh: None,
             miss_counts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn snapshot(&self) -> BatterySnapshot {
+    pub fn snapshot_if_changed(&self, last_rev: u64) -> Option<BatterySnapshot> {
+        if self.revision.load(Ordering::Acquire) == last_rev {
+            return None;
+        }
         self.latest
             .lock()
+            .ok()
+            .filter(|g| g.revision != last_rev)
             .map(|g| g.clone())
-            .unwrap_or_default()
     }
 
     pub fn poll_if_due(&mut self, force: bool, expanded: bool) {
-        let is_empty = self
-            .latest
-            .lock()
-            .map(|g| g.devices.is_empty())
-            .unwrap_or(true);
+        let is_empty = self.is_empty.load(Ordering::Acquire);
         let interval = if is_empty {
             EMPTY_RETRY_INTERVAL_SECS
         } else if expanded {
@@ -201,12 +205,15 @@ impl BatteryService {
             g.probing = true;
         }
         let latest = Arc::clone(&self.latest);
+        let revision = Arc::clone(&self.revision);
+        let is_empty_flag = Arc::clone(&self.is_empty);
         let in_flight = Arc::clone(&self.in_flight);
         let miss_counts = Arc::clone(&self.miss_counts);
         let _ = std::thread::Builder::new()
             .name("wac-batt-probe".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                crate::logger::ensure_thread_stack_guarantee();
                 let fresh = collect_all_batteries();
                 if let Ok(mut g) = latest.lock() {
                     let merged = if let Ok(mut misses) = miss_counts.lock() {
@@ -215,8 +222,11 @@ impl BatteryService {
                         fresh
                     };
                     if g.devices != merged {
+                        let empty = merged.is_empty();
                         g.devices = merged;
                         g.revision = g.revision.wrapping_add(1);
+                        is_empty_flag.store(empty, Ordering::Release);
+                        revision.store(g.revision, Ordering::Release);
                     }
                     g.probing = false;
                 }
@@ -463,7 +473,7 @@ fn probe_system_battery() -> Option<BatteryDevice> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid {
     data1: u32,
     data2: u16,
@@ -541,6 +551,17 @@ const DEVPKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
     pid: 2,
 };
 
+// DEVPKEY_Bluetooth_DeviceAddress = {2BD67D8B-8BEB-48D5-87E0-6CDA3428040A}, 1 (DEVPROP_TYPE_STRING)
+const DEVPKEY_BLUETOOTH_DEVICE_ADDRESS: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x2BD6_7D8B,
+        data2: 0x8BEB,
+        data3: 0x48D5,
+        data4: [0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A],
+    },
+    pid: 1,
+};
+
 #[link(name = "setupapi")]
 extern "system" {
     fn SetupDiGetClassDevsW(
@@ -564,6 +585,13 @@ extern "system" {
         required_size: *mut u32,
         flags: u32,
     ) -> i32;
+    fn SetupDiGetDeviceInstanceIdW(
+        dev_info_set: isize,
+        dev_info_data: *const SpDevInfoData,
+        instance_id: *mut u16,
+        instance_id_size: u32,
+        required_size: *mut u32,
+    ) -> i32;
     fn SetupDiDestroyDeviceInfoList(dev_info_set: isize) -> i32;
     fn SetupDiEnumDeviceInterfaces(
         dev_info_set: isize,
@@ -582,9 +610,13 @@ extern "system" {
     ) -> i32;
 }
 
-fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> Option<String> {
+fn read_dev_prop_wide<const N: usize>(
+    hdev: isize,
+    info: &SpDevInfoData,
+    key: &DevPropKey,
+) -> Option<([u16; N], u32)> {
     let mut prop_type = 0u32;
-    let mut buf = [0u16; 256];
+    let mut buf = [0u16; N];
     let ok = unsafe {
         SetupDiGetDevicePropertyW(
             hdev,
@@ -597,16 +629,14 @@ fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> 
             0,
         )
     };
-    if ok == 0 {
-        return None;
-    }
+    (ok != 0).then_some((buf, prop_type))
+}
+
+fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> Option<String> {
+    let (buf, _) = read_dev_prop_wide::<256>(hdev, info, key)?;
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    (!s.is_empty()).then_some(s)
 }
 
 fn read_dev_prop_bytes<const N: usize>(
@@ -638,6 +668,121 @@ fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
     *g != [0u8; 16] && *g != BASE_CONTAINER_ID
 }
 
+const DEVPROP_TYPE_STRING: u32 = 18;
+
+fn is_bt_class_guid(g: &Guid) -> bool {
+    // 标准蓝牙类别：{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}
+    const BT_CLASS: Guid = Guid {
+        data1: 0xE0CB_F06C,
+        data2: 0xCD8B,
+        data3: 0x4647,
+        data4: [0xBB, 0x8A, 0x26, 0x3B, 0x43, 0xF0, 0xF9, 0x74],
+    };
+    // 蓝牙 LE 设备类别：{781AEE18-7733-4CE4-ADD0-91F41C67B592}
+    const BT_LE_CLASS: Guid = Guid {
+        data1: 0x781A_EE18,
+        data2: 0x7733,
+        data3: 0x4CE4,
+        data4: [0xAD, 0xD0, 0x91, 0xF4, 0x1C, 0x67, 0xB5, 0x92],
+    };
+    *g == BT_CLASS || *g == BT_LE_CLASS
+}
+
+fn is_bt_instance_id_utf16(wide: &[u16]) -> bool {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let s = &wide[..len];
+    let has_prefix = |pfx: &[u8]| {
+        s.len() >= pfx.len()
+            && pfx
+                .iter()
+                .zip(s.iter())
+                .all(|(&p, &wc)| wc <= 0x7F && (wc as u8).to_ascii_uppercase() == p)
+    };
+    has_prefix(b"BTHENUM\\")
+        || has_prefix(b"BTHLE\\")
+        || has_prefix(b"BTHLEDEVICE\\")
+        || has_prefix(b"BTH\\")
+}
+
+fn is_bt_instance_id(hdev: isize, info: &SpDevInfoData) -> bool {
+    let mut buf = [0u16; 256];
+    let ok = unsafe {
+        SetupDiGetDeviceInstanceIdW(
+            hdev,
+            info,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && is_bt_instance_id_utf16(&buf)
+}
+
+fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
+    let mut out = [0u8; 12];
+    let mut len = 0usize;
+    let mut any_nonzero = false;
+    for &wc in wide {
+        if wc == 0 {
+            break;
+        }
+        if wc > 0x7F {
+            return None;
+        }
+        let b = wc as u8;
+        if b.is_ascii_hexdigit() {
+            if len >= 12 {
+                return None;
+            }
+            let lc = b.to_ascii_lowercase();
+            if lc != b'0' {
+                any_nonzero = true;
+            }
+            out[len] = lc;
+            len += 1;
+        } else if matches!(b, b':' | b'-' | b' ' | b'\t') {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    (len == 12 && any_nonzero).then_some(out)
+}
+
+fn read_bt_mac_key(hdev: isize, info: &SpDevInfoData) -> Option<[u8; 12]> {
+    let (buf, prop_type) = read_dev_prop_wide::<32>(hdev, info, &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS)?;
+    if prop_type != DEVPROP_TYPE_STRING {
+        return None;
+    }
+    parse_bt_mac_utf16(&buf)
+}
+
+/// 判断蓝牙电量候选节点是否在线：
+/// Windows 下 HFP 电量节点（Hands-Free AG/HF）在耳机或手机已连接时自身常回报
+/// DEVPKEY_Device_IsConnected=false，而同 ContainerId 或同 MAC 的主蓝牙节点／音频端点为 true；
+/// 仅当节点自身与同容器／同 MAC 全数未连接时，才视为离线历史电量缓存并过滤。
+fn resolve_bluetooth_online(
+    is_conn: Option<bool>,
+    cid_online: Option<bool>,
+    mac_online: Option<bool>,
+) -> bool {
+    let s = [is_conn, cid_online, mac_online];
+    s.contains(&Some(true)) || !s.contains(&Some(false))
+}
+
+macro_rules! win_drop_guard {
+    ($name:ident($ty:ty), $valid:expr, $free:ident) => {
+        struct $name($ty);
+        impl Drop for $name {
+            fn drop(&mut self) {
+                if ($valid)(self.0) { unsafe { let _ = $free(self.0); } }
+            }
+        }
+    };
+}
+
+win_drop_guard!(SetupDiInfoSet(isize), |h| h != 0 && h != INVALID_HANDLE_VALUE, SetupDiDestroyDeviceInfoList);
+
 fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut out = Vec::new();
     let hdev = unsafe {
@@ -651,9 +796,11 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     if hdev == INVALID_HANDLE_VALUE || hdev == 0 {
         return out;
     }
+    let hdev = SetupDiInfoSet(hdev);
 
     let mut candidates = Vec::new();
     let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
+    let mut mac_connected: HashMap<[u8; 12], bool> = HashMap::new();
 
     let mut idx = 0u32;
     loop {
@@ -663,45 +810,55 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
             dev_inst: 0,
             reserved: 0,
         };
-        if unsafe { SetupDiEnumDeviceInfo(hdev, idx, &mut info) } == 0 {
+        if unsafe { SetupDiEnumDeviceInfo(hdev.0, idx, &mut info) } == 0 {
             break;
         }
         idx += 1;
 
-        let is_conn = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
-        let cid = is_conn.and_then(|conn| {
-            let g = read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)?;
-            if !is_valid_bt_container_id(&g) {
-                return None;
-            }
-            cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
-            Some(g)
-        });
+        // 仅纳管蓝牙类别或 BTHENUM/BTHLE/BTH 实例节点，避免 USB 有线同容器污染并减少非蓝牙 SetupAPI 查询。
+        if !is_bt_class_guid(&info.class_guid) && !is_bt_instance_id(hdev.0, &info) {
+            continue;
+        }
 
-        if let Some([batt]) = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
+        let is_conn = read_dev_prop_bytes::<1>(hdev.0, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
+        let mut cid = None;
+        let mut mac = None;
+        if let Some(conn) = is_conn {
+            if let Some(g) = read_dev_prop_bytes::<16>(hdev.0, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+                .filter(is_valid_bt_container_id)
+            {
+                cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
+                cid = Some(g);
+            }
+            if let Some(m) = read_bt_mac_key(hdev.0, &info) {
+                mac_connected.entry(m).and_modify(|v| *v |= conn).or_insert(conn);
+                mac = Some(m);
+            }
+        }
+
+        if let Some([batt]) = read_dev_prop_bytes::<1>(hdev.0, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
             if batt <= 100 {
                 let cid = cid.or_else(|| {
-                    read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+                    read_dev_prop_bytes::<16>(hdev.0, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
                         .filter(is_valid_bt_container_id)
                 });
-                let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
-                    .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
+                let mac = mac.or_else(|| read_bt_mac_key(hdev.0, &info));
+                let raw_name = read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
+                    .or_else(|| read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_DESC))
                     .unwrap_or_else(|| "蓝牙设备".to_string());
-                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid));
+                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid, mac));
             }
         }
     }
+    drop(hdev);
 
-    unsafe {
-        let _ = SetupDiDestroyDeviceInfoList(hdev);
-    }
+    // 优先处理明确在线的电量节点，避免同设备的过期离线节点抢占 seen_names。
+    candidates.sort_by_key(|c| c.3 != Some(true));
 
-    for (dev_inst, raw_name, batt, is_conn, cid) in candidates {
-        let online = match is_conn {
-            Some(c) => c,
-            None => cid.and_then(|g| cid_connected.get(&g).copied()).unwrap_or(true),
-        };
-        if !online {
+    for (dev_inst, raw_name, batt, is_conn, cid, mac) in candidates {
+        let cid_online = cid.and_then(|g| cid_connected.get(&g).copied());
+        let mac_online = mac.and_then(|m| mac_connected.get(&m).copied());
+        if !resolve_bluetooth_online(is_conn, cid_online, mac_online) {
             continue;
         }
         let kind = infer_device_kind(&raw_name, 0, 0);
@@ -814,7 +971,10 @@ const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const ERROR_IO_PENDING: u32 = 997;
+const ERROR_IO_INCOMPLETE: u32 = 996;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+const HID_CANCEL_WAIT_MS: u32 = 200;
 const HIDP_REPORT_OUTPUT: i32 = 1;
 const HIDP_REPORT_FEATURE: i32 = 2;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
@@ -879,6 +1039,7 @@ extern "system" {
         initial_state: i32,
         name: *const u16,
     ) -> isize;
+    fn ResetEvent(h: isize) -> i32;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn GetOverlappedResult(
         h: isize,
@@ -886,154 +1047,145 @@ extern "system" {
         bytes_transferred: *mut u32,
         wait: i32,
     ) -> i32;
+    fn GetOverlappedResultEx(
+        h: isize,
+        overlapped: *mut Overlapped,
+        bytes_transferred: *mut u32,
+        wait_ms: u32,
+        alertable: i32,
+    ) -> i32;
     fn CancelIoEx(h: isize, overlapped: *mut Overlapped) -> i32;
     fn GetLastError() -> u32;
 }
 
-struct HidHandle(isize);
-impl Drop for HidHandle {
-    fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+win_drop_guard!(HidHandle(isize), |h| h != 0 && h != INVALID_HANDLE_VALUE, CloseHandle);
+win_drop_guard!(HidPreparsedData(*mut c_void), |p: *mut c_void| !p.is_null(), HidD_FreePreparsedData);
 
 fn open_hid(path_wide: &[u16], rw: bool) -> Option<HidHandle> {
     let access = if rw { GENERIC_READ | GENERIC_WRITE } else { 0 };
     let h = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            0,
-        )
+        CreateFileW(path_wide.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0)
     };
-    if h == INVALID_HANDLE_VALUE || h == 0 {
-        None
+    (h != INVALID_HANDLE_VALUE && h != 0).then_some(HidHandle(h))
+}
+
+struct HidIoCtx { handle: isize, evt: isize, poisoned: bool }
+
+impl HidIoCtx {
+    fn new(handle: isize, evt: isize) -> Self { Self { handle, evt, poisoned: false } }
+    fn is_usable(&self) -> bool { !self.poisoned && self.handle != 0 && self.evt != 0 }
+}
+
+struct PendingHidIo {
+    ov: Overlapped,
+    buf: Box<[u8]>,
+}
+
+enum HidIoOp<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+fn hid_overlapped_io(
+    io: &mut HidIoCtx,
+    op: HidIoOp<'_>,
+    timeout_ms: u32,
+) -> Option<usize> {
+    if !io.is_usable() || unsafe { ResetEvent(io.evt) } == 0 {
+        return None;
+    }
+    let buf: Box<[u8]> = match &op {
+        HidIoOp::Read(dst) => vec![0u8; dst.len()].into_boxed_slice(),
+        HidIoOp::Write(src) => src.to_vec().into_boxed_slice(),
+    };
+    // 将 Overlapped 与缓冲区托管到堆上，防止超时无法取消时驱动回写已释放栈帧导致 UAF。
+    let mut pending = Box::new(PendingHidIo {
+        ov: Overlapped {
+            h_event: io.evt,
+            ..Default::default()
+        },
+        buf,
+    });
+    let mut transferred = 0u32;
+    let ok = match op {
+        HidIoOp::Read(_) => unsafe {
+            ReadFile(
+                io.handle,
+                pending.buf.as_mut_ptr(),
+                pending.buf.len() as u32,
+                &mut transferred,
+                &mut pending.ov,
+            )
+        },
+        HidIoOp::Write(_) => unsafe {
+            WriteFile(
+                io.handle,
+                pending.buf.as_ptr(),
+                pending.buf.len() as u32,
+                &mut transferred,
+                &mut pending.ov,
+            )
+        },
+    };
+    if ok != 0 {
+        // 同步完成分支同样经由 GetOverlappedResult 确认字节数，必要时回退 internal_high。
+        let got = unsafe {
+            GetOverlappedResult(io.handle, &mut pending.ov, &mut transferred, 0)
+        };
+        if (got == 0 || transferred == 0) && pending.ov.internal_high != 0 {
+            transferred = pending.ov.internal_high as u32;
+        }
     } else {
-        Some(HidHandle(h))
-    }
-}
-
-fn hid_read_only(handle: isize, in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
-    let evt_r = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-    if evt_r == 0 {
-        return None;
-    }
-    let _evt_r_guard = HidHandle(evt_r);
-    let mut ov_r = Overlapped {
-        h_event: evt_r,
-        ..Default::default()
-    };
-    let mut read = 0u32;
-    let r_ok = unsafe {
-        ReadFile(
-            handle,
-            in_buf.as_mut_ptr(),
-            in_buf.len() as u32,
-            &mut read,
-            &mut ov_r,
-        )
-    };
-    if r_ok == 0 {
         if unsafe { GetLastError() } != ERROR_IO_PENDING {
             return None;
         }
-        if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(io.evt, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
-                let _ = CancelIoEx(handle, &mut ov_r);
-            }
-            return None;
-        }
-        if unsafe { GetOverlappedResult(handle, &mut ov_r, &mut read, 0) } == 0 {
-            return None;
-        }
-    }
-    Some(read as usize)
-}
-
-fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
-    let evt = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-    if evt == 0 {
-        return None;
-    }
-    let _evt_guard = HidHandle(evt);
-
-    let mut ov_w = Overlapped {
-        h_event: evt,
-        ..Default::default()
-    };
-    let mut written = 0u32;
-    let w_ok = unsafe {
-        WriteFile(
-            handle,
-            out_report.as_ptr(),
-            out_report.len() as u32,
-            &mut written,
-            &mut ov_w,
-        )
-    };
-    if w_ok == 0 {
-        if unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return None;
-        }
-        if unsafe { WaitForSingleObject(evt, timeout_ms) } != WAIT_OBJECT_0 {
-            unsafe {
-                if CancelIoEx(handle, &mut ov_w) != 0 {
-                    let _ = WaitForSingleObject(evt, 20);
-                    let _ = GetOverlappedResult(handle, &mut ov_w, &mut written, 0);
+                let _ = CancelIoEx(io.handle, &mut pending.ov);
+                // 取消后限时等待 200ms：正常完成则回收 Box；极端坏驱动卡死则先关句柄并泄漏小 Box 防 UAF 且绝不锁死 in_flight。
+                let res = GetOverlappedResultEx(
+                    io.handle,
+                    &mut pending.ov,
+                    &mut transferred,
+                    HID_CANCEL_WAIT_MS,
+                    0,
+                );
+                if res == 0 {
+                    let err = GetLastError();
+                    if err == WAIT_TIMEOUT || err == ERROR_IO_INCOMPLETE {
+                        let _ = CloseHandle(io.handle);
+                        io.poisoned = true;
+                        std::mem::forget(pending);
+                    }
                 }
             }
             return None;
         }
-        if unsafe { GetOverlappedResult(handle, &mut ov_w, &mut written, 0) } == 0 {
+        if unsafe { GetOverlappedResult(io.handle, &mut pending.ov, &mut transferred, 0) } == 0 {
             return None;
         }
     }
+    if let HidIoOp::Read(dst) = op {
+        let n = (transferred as usize).min(dst.len());
+        dst[..n].copy_from_slice(&pending.buf[..n]);
+        Some(n)
+    } else {
+        Some(transferred as usize)
+    }
+}
 
-    let evt_r = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-    if evt_r == 0 {
-        return None;
-    }
-    let _evt_r_guard = HidHandle(evt_r);
-    let mut ov_r = Overlapped {
-        h_event: evt_r,
-        ..Default::default()
-    };
-    let mut read = 0u32;
-    let r_ok = unsafe {
-        ReadFile(
-            handle,
-            in_buf.as_mut_ptr(),
-            in_buf.len() as u32,
-            &mut read,
-            &mut ov_r,
-        )
-    };
-    if r_ok == 0 {
-        if unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return None;
-        }
-        if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
-            unsafe {
-                if CancelIoEx(handle, &mut ov_r) != 0 {
-                    let _ = WaitForSingleObject(evt_r, 20);
-                    let _ = GetOverlappedResult(handle, &mut ov_r, &mut read, 0);
-                }
-            }
-            return None;
-        }
-        if unsafe { GetOverlappedResult(handle, &mut ov_r, &mut read, 0) } == 0 {
-            return None;
-        }
-    }
-    Some(read as usize)
+fn hid_read_only(io: &mut HidIoCtx, in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+    hid_overlapped_io(io, HidIoOp::Read(in_buf), timeout_ms)
+}
+
+fn hid_write_read(
+    io: &mut HidIoCtx,
+    out_report: &[u8],
+    in_buf: &mut [u8],
+    timeout_ms: u32,
+) -> Option<usize> {
+    hid_overlapped_io(io, HidIoOp::Write(out_report), timeout_ms)?;
+    hid_overlapped_io(io, HidIoOp::Read(in_buf), timeout_ms)
 }
 
 fn hid_read_product_name(handle: isize) -> String {
@@ -1072,6 +1224,13 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
     if hdev == INVALID_HANDLE_VALUE || hdev == 0 {
         return out;
     }
+    let hdev = SetupDiInfoSet(hdev);
+
+    let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+    let mut detail_buf: Vec<u8> = Vec::new();
+    let mut path_wide: Vec<u16> = Vec::new();
+    // 整个枚举周期复用单个内核 Event，避免单次探测频繁 CreateEventW / CloseHandle。
+    let mut shared_evt: Option<HidHandle> = None;
 
     let mut idx = 0u32;
     loop {
@@ -1082,7 +1241,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
             reserved: 0,
         };
         if unsafe {
-            SetupDiEnumDeviceInterfaces(hdev, std::ptr::null(), &hid_guid, idx, &mut if_data)
+            SetupDiEnumDeviceInterfaces(hdev.0, std::ptr::null(), &hid_guid, idx, &mut if_data)
         } == 0
         {
             break;
@@ -1092,7 +1251,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
         let mut req_size = 0u32;
         unsafe {
             let _ = SetupDiGetDeviceInterfaceDetailW(
-                hdev,
+                hdev.0,
                 &if_data,
                 std::ptr::null_mut(),
                 0,
@@ -1103,12 +1262,12 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
         if req_size < 8 || req_size > 4096 {
             continue;
         }
-        let mut detail_buf = vec![0u8; req_size as usize];
-        let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+        detail_buf.clear();
+        detail_buf.resize(req_size as usize, 0);
         detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
         if unsafe {
             SetupDiGetDeviceInterfaceDetailW(
-                hdev,
+                hdev.0,
                 &if_data,
                 detail_buf.as_mut_ptr(),
                 req_size,
@@ -1119,17 +1278,25 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
         {
             continue;
         }
-        let path_bytes = &detail_buf[4..];
-        let path_wide: Vec<u16> = path_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        path_wide.clear();
+        path_wide.extend(
+            detail_buf[4..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]])),
+        );
         if path_wide.is_empty() {
             continue;
         }
+        if path_wide.last().copied() != Some(0) {
+            path_wide.push(0);
+        }
 
-        let Some(dev) = open_hid(&path_wide, true).or_else(|| open_hid(&path_wide, false)) else {
-            continue;
+        let (dev, has_rw) = match open_hid(&path_wide, true) {
+            Some(h) => (h, true),
+            None => match open_hid(&path_wide, false) {
+                Some(h) => (h, false),
+                None => continue,
+            },
         };
 
         let mut attrs = HiddAttributes {
@@ -1140,19 +1307,22 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
             continue;
         }
 
-        let mut preparsed: *mut c_void = std::ptr::null_mut();
-        if unsafe { HidD_GetPreparsedData(dev.0, &mut preparsed) } == 0 || preparsed.is_null() {
+        let mut preparsed_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { HidD_GetPreparsedData(dev.0, &mut preparsed_ptr) } == 0
+            || preparsed_ptr.is_null()
+        {
             continue;
         }
+        let preparsed = HidPreparsedData(preparsed_ptr);
         let mut caps = HidpCaps::default();
-        let caps_ok = unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS;
+        let caps_ok = unsafe { HidP_GetCaps(preparsed.0, &mut caps) } == HIDP_STATUS_SUCCESS;
 
         let raw_name = hid_read_product_name(dev.0);
         let vid = attrs.vendor_id;
         let pid = attrs.product_id;
 
         if caps_ok {
-            if let Some((pct, chg)) = probe_standard_hid_battery(dev.0, preparsed, &caps) {
+            if let Some((pct, chg)) = probe_standard_hid_battery(dev.0, preparsed.0, &caps) {
                 let kind = infer_device_kind(&raw_name, caps.usage_page, caps.usage);
                 let name = clean_device_name(&raw_name, kind);
                 let key = format!("hid:{:04x}:{:04x}:{}", vid, pid, normalize_name(&name));
@@ -1167,34 +1337,59 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     });
                 }
             } else {
+                let evt_h = match shared_evt.as_ref() {
+                    Some(h) => h.0,
+                    None => {
+                        let e = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+                        if e != 0 {
+                            shared_evt = Some(HidHandle(e));
+                        }
+                        e
+                    }
+                };
+                let mut io = HidIoCtx::new(dev.0, evt_h);
                 let vendor_results = match vid {
-                    0x046D => probe_logitech_hidpp(dev.0, &caps, &raw_name, pid),
                     0x1532 => probe_razer_hyperspeed(dev.0, &caps, &raw_name, pid),
                     0x5253 | 0x3837 | 0x41E4 => {
-                        probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid)
+                        probe_mchose_realtek_hid(&mut io, has_rw, &caps, &raw_name, vid, pid)
                     }
-                    0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
-                    0x0B05 => probe_asus_rog_hid(dev.0, preparsed, &caps, &raw_name, pid),
-                    0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
-                    0x24AE => probe_rapoo_hid(dev.0, &caps, &raw_name, pid),
+                    0x046D | 0x1038 | 0x0B05 | 0x1B1C | 0x24AE | 0x054C if !has_rw => Vec::new(),
+                    0x046D => probe_logitech_hidpp(&mut io, &caps, &raw_name, pid),
+                    0x1038 => probe_steelseries_hid(&mut io, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(&mut io, preparsed.0, &caps, &raw_name, pid),
+                    0x1B1C => probe_corsair_hid(&mut io, &caps, &raw_name, pid),
+                    0x24AE => probe_rapoo_hid(&mut io, &caps, &raw_name, pid),
+                    0x054C => probe_sony_dualsense_hid(&mut io, &caps, &raw_name, pid),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
                     | 0x3434 | 0x3537 | 0x2F68 | 0x1EA7 | 0x320F | 0x361D | 0x372E | 0x19F5
                     | 0x260D | 0x3540 => {
-                        let mut r = probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid);
-                        if r.is_empty() {
-                            r = probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid);
+                        let mut r = if has_rw {
+                            probe_compx_nordic_hid(&mut io, &caps, &raw_name, vid, pid)
+                        } else {
+                            Vec::new()
+                        };
+                        if r.is_empty() && io.is_usable() {
+                            r = probe_mchose_realtek_hid(&mut io, has_rw, &caps, &raw_name, vid, pid);
                         }
                         r
                     }
-                    0x054C => probe_sony_dualsense_hid(dev.0, &caps, &raw_name, pid),
                     _ => {
-                        let mut r = probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid);
-                        if r.is_empty() {
-                            r = probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid);
+                        let mut r =
+                            probe_mchose_realtek_hid(&mut io, has_rw, &caps, &raw_name, vid, pid);
+                        if r.is_empty() && has_rw && io.is_usable() {
+                            r = probe_compx_nordic_hid(&mut io, &caps, &raw_name, vid, pid);
                         }
                         r
                     }
                 };
+                if io.poisoned {
+                    // 失控 IRP 可能在未来置位旧事件，隔离泄漏旧句柄避免后续设备收到幽灵信号。
+                    if let Some(old_evt) = shared_evt.take() {
+                        std::mem::forget(old_evt);
+                    }
+                    // 句柄已在超时隔离分支关闭，避免 HidHandle::drop 重复 CloseHandle。
+                    std::mem::forget(dev);
+                }
                 for item in vendor_results {
                     if seen_keys.insert(item.id.clone()) {
                         out.push(item);
@@ -1202,15 +1397,8 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                 }
             }
         }
-
-        unsafe {
-            let _ = HidD_FreePreparsedData(preparsed);
-        }
     }
 
-    unsafe {
-        let _ = SetupDiDestroyDeviceInfoList(hdev);
-    }
     out
 }
 
@@ -1271,7 +1459,7 @@ fn probe_standard_hid_battery(
 }
 
 fn probe_logitech_hidpp(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1300,7 +1488,10 @@ fn probe_logitech_hidpp(
             req[4] = (feat_id >> 8) as u8;
             req[5] = (feat_id & 0xFF) as u8;
             let mut resp = vec![0u8; in_len];
-            let Some(n) = hid_write_read(handle, &req[..msg_len.min(long_len)], &mut resp, HID_IO_TIMEOUT_MS) else {
+            let Some(n) = hid_write_read(io, &req[..msg_len.min(long_len)], &mut resp, HID_IO_TIMEOUT_MS) else {
+                if !io.is_usable() {
+                    return results;
+                }
                 break; // Device index silent / not connected
             };
             if n < 7 || resp[1] != dev_idx || resp[2] == 0x8F || resp[4] == 0 {
@@ -1314,7 +1505,10 @@ fn probe_logitech_hidpp(
             breq[2] = feat_idx;
             breq[3] = if feat_id == 0x1004 { 0x1A } else { 0x0A };
             let mut bresp = vec![0u8; in_len];
-            let Some(bn) = hid_write_read(handle, &breq[..msg_len.min(long_len)], &mut bresp, HID_IO_TIMEOUT_MS) else {
+            let Some(bn) = hid_write_read(io, &breq[..msg_len.min(long_len)], &mut bresp, HID_IO_TIMEOUT_MS) else {
+                if !io.is_usable() {
+                    return results;
+                }
                 break;
             };
             if bn < 7 || bresp[1] != dev_idx || bresp[2] != feat_idx {
@@ -1344,7 +1538,11 @@ fn probe_logitech_hidpp(
                 let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
                 let mut name = clean_device_name(raw_name, kind);
                 if name.eq_ignore_ascii_case("Logitech") || name == kind.short_label() {
-                    name = format!("罗技设备 #{dev_idx}");
+                    name = if crate::i18n::is_english() {
+                        format!("Logitech #{dev_idx}")
+                    } else {
+                        format!("罗技设备 #{dev_idx}")
+                    };
                 }
                 results.push(BatteryDevice {
                     id: format!("logi:{:04x}:{}", pid, dev_idx),
@@ -1421,7 +1619,8 @@ fn probe_razer_hyperspeed(
 }
 
 fn probe_mchose_realtek_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
+    has_rw: bool,
     caps: &HidpCaps,
     raw_name: &str,
     vid: u16,
@@ -1483,15 +1682,17 @@ fn probe_mchose_realtek_hid(
 
     let out_len = caps.output_report_byte_length as usize;
     let in_len = caps.input_report_byte_length as usize;
-    if (16..=128).contains(&out_len) && (16..=128).contains(&in_len) {
+    if has_rw && (16..=128).contains(&out_len) && (16..=128).contains(&in_len) {
         let mut req = vec![0xFFu8; out_len];
         req[0] = 0x11;
         req[1] = 0xF9; // 0x06 ^ 0xFF
         let mut resp = vec![0u8; in_len];
-        if let Some(n) = hid_write_read(handle, &req, &mut resp, 160) {
+        if let Some(n) = hid_write_read(io, &req, &mut resp, 160) {
             if let Some((pct, chg)) = parse_realtek_0x11(&resp[..n]) {
                 return make_device(pct, chg);
             }
+        } else if !io.is_usable() {
+            return Vec::new();
         }
     }
 
@@ -1500,19 +1701,21 @@ fn probe_mchose_realtek_hid(
         let mut req = vec![0xFFu8; feat_len];
         req[0] = 0x11;
         req[1] = 0xF9;
-        if unsafe { HidD_SetFeature(handle, req.as_ptr(), feat_len as u32) } != 0 {
-            if (16..=128).contains(&in_len) {
+        if unsafe { HidD_SetFeature(io.handle, req.as_ptr(), feat_len as u32) } != 0 {
+            if has_rw && (16..=128).contains(&in_len) {
                 let mut in_resp = vec![0u8; in_len];
-                if let Some(n) = hid_read_only(handle, &mut in_resp, 160) {
+                if let Some(n) = hid_read_only(io, &mut in_resp, 160) {
                     if let Some((pct, chg)) = parse_realtek_0x11(&in_resp[..n]) {
                         return make_device(pct, chg);
                     }
+                } else if !io.is_usable() {
+                    return Vec::new();
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
             let mut resp = vec![0u8; feat_len];
             resp[0] = 0x11;
-            if unsafe { HidD_GetFeature(handle, resp.as_mut_ptr(), feat_len as u32) } != 0 {
+            if unsafe { HidD_GetFeature(io.handle, resp.as_mut_ptr(), feat_len as u32) } != 0 {
                 if let Some((pct, chg)) = parse_realtek_0x11(&resp) {
                     return make_device(pct, chg);
                 }
@@ -1524,7 +1727,7 @@ fn probe_mchose_realtek_hid(
 }
 
 fn probe_rapoo_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1536,7 +1739,7 @@ fn probe_rapoo_hid(
     req[0] = 0x08;
     req[1] = 0x07;
     let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+    if let Some(n) = hid_write_read(io, &req, &mut resp, HID_IO_TIMEOUT_MS) {
         if n >= 6 && resp[0] == 0x08 && resp[4] <= 100 && resp[4] > 0 {
             let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
             let name = clean_device_name(raw_name, kind);
@@ -1554,7 +1757,7 @@ fn probe_rapoo_hid(
 }
 
 fn probe_compx_nordic_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     vid: u16,
@@ -1568,7 +1771,7 @@ fn probe_compx_nordic_hid(
     req[1] = 0x04;
     req[16] = 0x49;
     let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+    if let Some(n) = hid_write_read(io, &req, &mut resp, HID_IO_TIMEOUT_MS) {
         if n >= 8 && resp[0] == 0x08 && resp[1] == 0x04 && resp[6] <= 100 {
             let pct = resp[6];
             let chg = resp[7] != 0;
@@ -1588,7 +1791,7 @@ fn probe_compx_nordic_hid(
 }
 
 fn probe_steelseries_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1601,7 +1804,7 @@ fn probe_steelseries_hid(
         req[0] = 0x00;
         req[1] = cmd;
         let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-        if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+        if let Some(n) = hid_write_read(io, &req, &mut resp, HID_IO_TIMEOUT_MS) {
             if n >= 3 && resp[1] == cmd && resp[2] <= 100 {
                 let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
                 let name = clean_device_name(raw_name, kind);
@@ -1614,6 +1817,8 @@ fn probe_steelseries_hid(
                     transport: BatteryTransport::Wireless24G,
                 }];
             }
+        } else if !io.is_usable() {
+            return Vec::new();
         }
     }
     Vec::new()
@@ -1706,7 +1911,7 @@ fn parse_asus_rog_kb_mouse_response(
 }
 
 fn probe_asus_rog_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     preparsed: *mut c_void,
     caps: &HidpCaps,
     raw_name: &str,
@@ -1740,7 +1945,7 @@ fn probe_asus_rog_hid(
             req[1] = 0x12;
             req[2] = cmd;
             resp.fill(0);
-            let Some(n) = hid_write_read(handle, &req, &mut resp, 80) else {
+            let Some(n) = hid_write_read(io, &req, &mut resp, 80) else {
                 return Vec::new();
             };
             if n >= 3 && resp[1] == 0xFF && resp[2] == 0xAA {
@@ -1777,7 +1982,7 @@ fn probe_asus_rog_hid(
 }
 
 fn probe_corsair_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1791,7 +1996,7 @@ fn probe_corsair_hid(
     req[2] = 0x02;
     req[3] = 0x0F;
     let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+    if let Some(n) = hid_write_read(io, &req, &mut resp, HID_IO_TIMEOUT_MS) {
         if n >= 6 && resp[2] == 0x02 && resp[3] == 0x0F {
             let val = u16::from_le_bytes([resp[4], resp[5]]);
             let pct = (val / 10).min(100) as u8;
@@ -1811,7 +2016,7 @@ fn probe_corsair_hid(
 }
 
 fn probe_sony_dualsense_hid(
-    handle: isize,
+    io: &mut HidIoCtx,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1820,28 +2025,9 @@ fn probe_sony_dualsense_hid(
         return Vec::new();
     }
     let mut buf = vec![0u8; caps.input_report_byte_length as usize];
-    let evt = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-    if evt == 0 {
+    let Some(read) = hid_read_only(io, &mut buf, HID_IO_TIMEOUT_MS) else {
         return Vec::new();
-    }
-    let _g = HidHandle(evt);
-    let mut ov = Overlapped {
-        h_event: evt,
-        ..Default::default()
     };
-    let mut read = 0u32;
-    let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read, &mut ov) };
-    if ok == 0 {
-        if unsafe { GetLastError() } != ERROR_IO_PENDING
-            || unsafe { WaitForSingleObject(evt, HID_IO_TIMEOUT_MS) } != WAIT_OBJECT_0
-            || unsafe { GetOverlappedResult(handle, &mut ov, &mut read, 0) } == 0
-        {
-            unsafe {
-                let _ = CancelIoEx(handle, &mut ov);
-            }
-            return Vec::new();
-        }
-    }
     if read >= 54 {
         let batt_byte = if pid == 0x0CE6 || pid == 0x0DF2 {
             buf[53]
@@ -1925,6 +2111,32 @@ mod tests {
         assert!(!is_valid_bt_container_id(&[0u8; 16]));
         assert!(!is_valid_bt_container_id(&[0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
         assert!(is_valid_bt_container_id(&[1u8; 16]));
+        let mac_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0-A3-F2-F8-5C-C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0 A3 F2 F8 5C C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("882F92C2A67C")), Some(*b"882f92c2a67c"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:ZZ")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0/A3/F2/F8/5C/C9")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:C9x")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("000000000000")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("bad")), None);
+        assert!(is_bt_instance_id_utf16(&mac_u16("BTHENUM\\Dev_B0A3F2F85CC9\\7&1234")));
+        assert!(is_bt_instance_id_utf16(&mac_u16("bthledevice\\{0000180f}\\abc")));
+        assert!(is_bt_instance_id_utf16(&mac_u16("BTHLE\\Dev_112233445566\\abc")));
+        assert!(!is_bt_instance_id_utf16(&mac_u16("USB\\VID_046D&PID_C547\\abc")));
+        assert!(!is_bt_instance_id_utf16(&mac_u16("PCI\\VEN_8086&DEV_1234\\abc")));
+
+        // HFP 子节点为 false 但同 ContainerId 或同 MAC 已有节点在线时，必须判定为在线
+        assert!(resolve_bluetooth_online(Some(false), Some(true), Some(false)));
+        assert!(resolve_bluetooth_online(Some(false), Some(false), Some(true)));
+        assert!(resolve_bluetooth_online(Some(true), Some(false), Some(false)));
+        // 整个设备容器与 MAC 均未连接时，必须过滤离线电量缓存
+        assert!(!resolve_bluetooth_online(Some(false), Some(false), Some(false)));
+        assert!(!resolve_bluetooth_online(Some(false), None, None));
+        assert!(!resolve_bluetooth_online(None, Some(false), None));
+        // 旧系统完全不提供 IsConnected 时保守显示
+        assert!(resolve_bluetooth_online(None, None, None));
 
         let snap = BatterySnapshot {
             devices: vec![
@@ -2003,6 +2215,34 @@ mod tests {
         assert!(!is_non_battery_asus_device("ROG GLADIUS IV ACE"));
         assert_eq!(infer_device_kind("ROG Cetra True Wireless", 0, 0), BatteryDeviceKind::Headset);
         assert_eq!(infer_device_kind("ROG RAIKIRI II XBOX WIRELESS", 0, 0), BatteryDeviceKind::Gamepad);
+    }
+
+    #[test]
+    fn snapshot_if_changed_skips_unchanged_revision() {
+        let svc = BatteryService::new();
+        assert!(svc.snapshot_if_changed(0).is_none());
+        if let Ok(mut g) = svc.latest.lock() {
+            g.revision = 2;
+            svc.revision.store(2, Ordering::Release);
+        }
+        let snap = svc.snapshot_if_changed(0).expect("changed revision should return snapshot");
+        assert_eq!(snap.revision, 2);
+        assert!(svc.snapshot_if_changed(2).is_none());
+    }
+
+    #[test]
+    fn hid_io_ctx_blocks_closed_or_poisoned_handles() {
+        let mut ctx = HidIoCtx::new(1, 2);
+        assert!(ctx.is_usable());
+        ctx.poisoned = true;
+        assert!(!ctx.is_usable());
+        let mut buf = [0u8; 8];
+        assert!(hid_read_only(&mut ctx, &mut buf, 10).is_none());
+        assert!(hid_write_read(&mut ctx, &[1, 2], &mut buf, 10).is_none());
+
+        let mut empty = HidIoCtx::new(0, 0);
+        assert!(!empty.is_usable());
+        assert!(hid_read_only(&mut empty, &mut buf, 10).is_none());
     }
 
     #[test]
