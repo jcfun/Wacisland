@@ -2266,13 +2266,6 @@ pub fn measure_widget_width(
     }
 }
 
-pub fn measure_widgets_content_width_from(
-    cfg: &AppConfig,
-    widths: &[f32; WidgetKind::COUNT],
-) -> f32 {
-    measure_widgets_content_width_for_media(cfg, widths, false)
-}
-
 pub fn measure_widgets_content_width_for_media(
     cfg: &AppConfig,
     widths: &[f32; WidgetKind::COUNT],
@@ -2309,11 +2302,12 @@ pub fn measure_widgets_extension_width_for_media(
     }
 }
 
-pub fn measure_widgets_standalone_width_from(
+pub fn measure_widgets_standalone_width_for_media(
     cfg: &AppConfig,
     widths: &[f32; WidgetKind::COUNT],
+    media_playing: bool,
 ) -> f32 {
-    let content = measure_widgets_content_width_from(cfg, widths);
+    let content = measure_widgets_content_width_for_media(cfg, widths, media_playing);
     if content <= 0.0 {
         0.0
     } else {
@@ -2374,6 +2368,33 @@ pub enum PrimaryZonePlacement {
     Middle(f32),
     /// Primary sits after all widgets: whole strip shifts left by primary width.
     Rightmost,
+}
+
+/// Widget order and primary-zone insertion point as actually drawn for the
+/// current media state.
+///
+/// `hide_widgets_during_media` removes widgets from the strip while a session
+/// is playing, but `primary_zone_order` is an index into the *full* widget
+/// order. Looking the placement up with the full order lands on a widget whose
+/// animated opacity is zero, which makes `widget_primary_placement` fall back
+/// to `Leftmost` - the whole strip then collapses to the right-hand edge and
+/// ignores the configured ordering. Remap the leading count onto the filtered
+/// order so the primary zone keeps its relative position.
+pub fn primary_zone_placement_order(
+    cfg: &AppConfig,
+    media_playing: bool,
+) -> (Vec<WidgetKind>, usize) {
+    let full: Vec<WidgetKind> = visible_widgets(cfg).into_iter().flatten().collect();
+    let leading = cfg.primary_zone_order_clamped().min(full.len());
+    let effective_leading = full[..leading]
+        .iter()
+        .filter(|&&kind| !cfg.is_widget_hidden_for_media(kind, media_playing))
+        .count();
+    let order: Vec<WidgetKind> = full
+        .into_iter()
+        .filter(|kind| !cfg.is_widget_hidden_for_media(*kind, media_playing))
+        .collect();
+    (order, effective_leading)
 }
 
 /// Computes how the primary zone is placed among visible widgets.
@@ -12543,5 +12564,121 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(playing, vec![WidgetKind::Clock]);
+    }
+
+    fn anim_frame_for(order: &[WidgetKind]) -> WidgetAnimFrame {
+        let mut anim = WidgetAnimFrame::default();
+        let mut cursor = 0.0f32;
+        for (idx, &kind) in order.iter().enumerate() {
+            if idx > 0 {
+                cursor += WIDGET_ITEM_GAP;
+            }
+            let i = kind.index();
+            anim.slot_x[i] = cursor;
+            anim.slot_w[i] = 40.0;
+            anim.opacity[i] = 1.0;
+            cursor += 40.0;
+        }
+        anim
+    }
+
+    #[test]
+    fn media_hidden_widgets_keep_the_primary_zone_ordering() {
+        let mut cfg = AppConfig::default();
+        for kind in [
+            WidgetKind::Resource,
+            WidgetKind::Network,
+            WidgetKind::Weather,
+            WidgetKind::Clock,
+        ] {
+            cfg.set_widget_enabled(kind, true);
+        }
+        let full: Vec<WidgetKind> = visible_widgets(&cfg).into_iter().flatten().collect();
+        assert_eq!(full.len(), 4);
+        // Primary zone sits after the first two widgets.
+        cfg.primary_zone_order = 2;
+        cfg.clamp_primary_zone_order();
+        cfg.hide_widgets_during_media = true;
+        // Only the 2nd and 4th widget survive during playback: one on each
+        // side of the primary zone's configured position.
+        cfg.media_kept_widgets = vec![full[1], full[3]];
+
+        let (idle_order, idle_leading) = primary_zone_placement_order(&cfg, false);
+        assert_eq!(idle_order, full);
+        assert_eq!(idle_leading, 2);
+
+        let (playing_order, playing_leading) = primary_zone_placement_order(&cfg, true);
+        assert_eq!(playing_order, vec![full[1], full[3]]);
+        // Resource (left of primary) is gone, Network stays -> 1 leading widget.
+        assert_eq!(playing_leading, 1);
+        assert_eq!(
+            playing_order,
+            visible_widgets_for_media(&cfg, true).into_iter().flatten().collect::<Vec<_>>()
+        );
+
+        let anim = anim_frame_for(&playing_order);
+        // The old full-order lookup hit a hidden widget (opacity 0) and
+        // collapsed to Leftmost, dropping the strip onto the right island edge.
+        assert_eq!(
+            widget_primary_placement(&anim, &idle_order, idle_leading),
+            PrimaryZonePlacement::Leftmost
+        );
+        assert_eq!(
+            widget_primary_placement(&anim, &playing_order, playing_leading),
+            PrimaryZonePlacement::Middle(44.0)
+        );
+
+        // Width estimates must use the same filtered set as the placement.
+        let widths = std::array::from_fn(|i| {
+            if playing_order.contains(&WidgetKind::ALL[i]) {
+                40.0
+            } else {
+                0.0
+            }
+        });
+        let content = measure_widgets_content_width_for_media(&cfg, &widths, true);
+        assert_eq!(content, 40.0 * 2.0 + WIDGET_ITEM_GAP);
+        assert_eq!(
+            measure_widgets_extension_width_for_media(&cfg, &widths, true),
+            WIDGET_STRIP_LEADING_GAP + content + WIDGET_STRIP_RIGHT_PAD
+        );
+        assert_eq!(
+            measure_widgets_standalone_width_for_media(&cfg, &widths, true),
+            (content + WIDGET_STRIP_RIGHT_PAD * 2.0).max(80.0)
+        );
+    }
+
+    #[test]
+    fn media_hidden_widgets_remap_edge_placements() {
+        let mut cfg = AppConfig::default();
+        for kind in [WidgetKind::Resource, WidgetKind::Network, WidgetKind::Weather] {
+            cfg.set_widget_enabled(kind, true);
+        }
+        cfg.hide_widgets_during_media = true;
+        let full: Vec<WidgetKind> = visible_widgets(&cfg).into_iter().flatten().collect();
+        assert_eq!(full.len(), 3);
+
+        // Every widget left of the primary is hidden -> primary becomes leftmost.
+        cfg.primary_zone_order = 2;
+        cfg.media_kept_widgets = vec![full[2]];
+        let (order, leading) = primary_zone_placement_order(&cfg, true);
+        assert_eq!(order, vec![full[2]]);
+        assert_eq!(leading, 0);
+        assert_eq!(
+            widget_primary_placement(&anim_frame_for(&order), &order, leading),
+            PrimaryZonePlacement::Leftmost
+        );
+
+        // All surviving widgets are left of the primary -> Rightmost, still
+        // respecting the ordering instead of falling back to the right edge.
+        cfg.primary_zone_order = 3;
+        cfg.media_kept_widgets = vec![full[0], full[1]];
+        let (order, leading) = primary_zone_placement_order(&cfg, true);
+        assert_eq!(order, vec![full[0], full[1]]);
+        assert_eq!(leading, 2);
+        assert_eq!(
+            widget_primary_placement(&anim_frame_for(&order), &order, leading),
+            PrimaryZonePlacement::Rightmost
+        );
     }
 }

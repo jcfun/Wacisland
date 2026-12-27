@@ -2588,6 +2588,7 @@ impl IslandRenderer {
         widget_snapshot: &crate::widgets::WidgetSnapshot,
         widget_anim: crate::widgets::WidgetAnimFrame,
         standalone_widgets: bool,
+        media_playing: bool,
         expanded_target: crate::widgets::ExpandedTarget,
         pager_nav: (bool, bool),
         clip_filter: crate::clipboard::ClipboardFilter,
@@ -2842,12 +2843,11 @@ impl IslandRenderer {
             && widget_anim.opacity.iter().any(|&o| o > 0.01);
 
         // Primary (lyric / idle) zone can be inserted between functional widgets.
-        // `primary_order` = how many visible widgets stay to its left.
-        let primary_order = cfg.primary_zone_order_clamped();
-        let visible_order: Vec<crate::widgets::WidgetKind> = crate::widgets::visible_widgets(cfg)
-            .into_iter()
-            .flatten()
-            .collect();
+        // `primary_order` = how many *actually drawn* widgets stay to its left;
+        // widgets auto-hidden during playback must be excluded from both the
+        // order and the leading count (see `primary_zone_placement_order`).
+        let (visible_order, primary_order) =
+            crate::widgets::primary_zone_placement_order(cfg, media_playing);
         let placement = if show_widgets && !standalone_widgets && !primary_hidden && morph_t < 0.25 {
             crate::widgets::widget_primary_placement(&widget_anim, &visible_order, primary_order)
         } else {

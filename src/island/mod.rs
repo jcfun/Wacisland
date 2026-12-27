@@ -3593,6 +3593,11 @@ impl IslandWindow {
         }
         self.file_relay_was_expanded = relay_expanded_now;
         let media_playing = media.has_session && media.is_playing;
+        // Ordering source shared by width estimation, the primary-zone shift
+        // and the renderer: widgets hidden during playback must not leave holes
+        // in the configured feature/primary ordering.
+        let (placement_order, effective_primary_order) =
+            crate::widgets::primary_zone_placement_order(cfg, media_playing);
         let widgets_enabled = !side_mode && crate::widgets::has_any_visible_widget(cfg);
         let widgets_visible =
             !side_mode && crate::widgets::has_any_visible_widget_for_media(cfg, media_playing);
@@ -3637,7 +3642,11 @@ impl IslandWindow {
         let (compact_width, widget_base_w) = if widgets_visible {
             if compact_widgets_only {
                 (
-                    crate::widgets::measure_widgets_standalone_width_from(cfg, &widget_widths),
+                    crate::widgets::measure_widgets_standalone_width_for_media(
+                        cfg,
+                        &widget_widths,
+                        media_playing,
+                    ),
                     0.0,
                 )
             } else {
@@ -3652,9 +3661,12 @@ impl IslandWindow {
                 // reserves a fixed minimum lane for it. Very short idle content
                 // ("仅时间") otherwise leaves the pill too narrow and the
                 // trailing widget segment overflows the right island edge.
-                if cfg.primary_zone_enabled && cfg.primary_zone_order_clamped() > 0 {
-                    let content =
-                        crate::widgets::measure_widgets_content_width_from(cfg, &widget_widths);
+                if cfg.primary_zone_enabled && effective_primary_order > 0 {
+                    let content = crate::widgets::measure_widgets_content_width_for_media(
+                        cfg,
+                        &widget_widths,
+                        media_playing,
+                    );
                     let dip_w = crate::widgets::widget_strip_dip_width(content);
                     w = w.max(crate::widgets::widget_split_min_pill_width(dip_w));
                 }
@@ -4155,14 +4167,12 @@ impl IslandWindow {
             && morph_t < 0.25
             && widget_anim_frame.ext_width > 0.1
         {
-            let order: Vec<crate::widgets::WidgetKind> = crate::widgets::visible_widgets(cfg)
-                .into_iter().flatten().collect();
             // Same origin as `draw_cached_strip_split`: bitmap left edge offset,
             // plus the bitmap-space cut (or the whole bitmap when widgets are
             // all on the left). Keeps the lyric/idle block aligned with the zone.
             let outer = crate::widgets::widget_split_outer_pad();
             match crate::widgets::widget_primary_placement(
-                &widget_anim_frame, &order, cfg.primary_zone_order_clamped(),
+                &widget_anim_frame, &placement_order, effective_primary_order,
             ) {
                 crate::widgets::PrimaryZonePlacement::Middle(s) => outer + s,
                 crate::widgets::PrimaryZonePlacement::Rightmost => {
@@ -4268,6 +4278,7 @@ impl IslandWindow {
                 self.widget_monitor.snapshot(),
                 widget_anim_frame,
                 compact_widgets_only,
+                media_playing,
                 displayed_target,
                 if self.active_toast.is_none() && self.active_banner.is_none() {
                     expanded_page_nav(
