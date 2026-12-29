@@ -20,8 +20,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, IsWindowVisible, LoadCursorW,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW,
     GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOREDRAW, SWP_NOSIZE,
@@ -666,6 +667,11 @@ impl IslandWindow {
                 h_px,
                 SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOOWNERZORDER,
             )?;
+
+            // Always start explicitly hidden: the first tick decides whether to show.
+            // On autostart, CreateWindowInBand/DWM init can surface the window before
+            // `is_visible` transitions, which would block Explorer's address/search bar.
+            let _ = ShowWindow(hwnd, SW_HIDE);
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
@@ -1595,17 +1601,10 @@ impl IslandWindow {
                 self.toast_comet.release_swap_chain_target();
                 self.weather_vfx.release_resources();
             }
-            unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if should_show {
-                        SW_SHOWNOACTIVATE
-                    } else {
-                        SW_HIDE
-                    },
-                );
-            }
             if should_show {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
                 self.ensure_topmost_if_needed(None);
             }
             self.sync_capture_exclusion(cfg);
@@ -1617,6 +1616,14 @@ impl IslandWindow {
                     "Island hidden"
                 },
             );
+        }
+        // Enforce the hidden state even when `is_visible` was already false:
+        // the shell/DWM can surface the window on autostart without a state change.
+        // A hidden island must never intercept clicks on Explorer's address/search bar.
+        if !should_show && unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
         let k = cfg.spring_stiffness;
         let bounce = cfg.spring_bounce as f32 / 100.0;
@@ -1733,7 +1740,15 @@ impl IslandWindow {
     }
 
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
-        if !self.is_visible || self.fullscreen_blocked {
+        if !self.is_visible {
+            if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        if self.fullscreen_blocked {
             return;
         }
         match crate::desktop::ensure_window_topmost_if_needed(self.hwnd, own_overlay) {
