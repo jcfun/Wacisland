@@ -38,67 +38,28 @@ pub const LIQUID_GLASS_REFRACTION_DEFAULT: f32 = 0.80;
 pub const LIQUID_GLASS_MAGNIFY_MIN: f32 = 1.00;
 pub const LIQUID_GLASS_MAGNIFY_MAX: f32 = 1.50;
 pub const LIQUID_GLASS_MAGNIFY_DEFAULT: f32 = 1.12;
-/// Encoded global hotkey: bits 8..=15 hold MOD_* flags, bits 0..=7 hold the virtual key.
-/// 0 means unset; invalid values fall back to the default at sanitize time.
-pub const HOTKEY_MOD_ALT: u32 = 0x0001;
-pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
-pub const HOTKEY_MOD_SHIFT: u32 = 0x0004;
-pub const HOTKEY_MOD_WIN: u32 = 0x0008;
+/// Default mouse-passthrough toggle, canonical form used by `hotkey::HotkeySpec`.
+const DEFAULT_PASSTHROUGH_HOTKEY: &str = "Alt+U";
+/// Legacy passthrough default (Ctrl+Alt+P) from custom builds before v1.0.3-custom.2.
+const LEGACY_PASSTHROUGH_CTRL_ALT_P: u32 = 0x0350;
 
-pub fn encode_hotkey(modifiers: u32, vk: u32) -> u32 {
-    ((modifiers & 0xFF) << 8) | (vk & 0xFF)
-}
-
-pub fn hotkey_modifiers(encoded: u32) -> u32 {
-    (encoded >> 8) & 0xFF
-}
-
-pub fn hotkey_vk(encoded: u32) -> u32 {
-    encoded & 0xFF
-}
-
-/// Default mouse-passthrough toggle: Alt+U.
-pub fn default_passthrough_hotkey() -> u32 {
-    encode_hotkey(HOTKEY_MOD_ALT, 0x55)
-}
-
-/// Default "temporarily hide the island" toggle: Alt+I.
-/// Legacy passthrough default (Ctrl+Alt+P), migrated to Alt+U on load.
-pub fn legacy_passthrough_hotkey() -> u32 {
-    encode_hotkey(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x50)
-}
-
-fn sanitize_hotkey(encoded: u32, fallback: u32) -> u32 {
-    let modifiers = hotkey_modifiers(encoded) & 0x0F;
-    let vk = hotkey_vk(encoded);
-    let valid_vk = (0x30..=0x39).contains(&vk)
-        || (0x41..=0x5A).contains(&vk)
-        || (0x70..=0x7B).contains(&vk);
-    if modifiers == 0 || !valid_vk {
-        fallback
-    } else {
-        encode_hotkey(modifiers, vk)
+/// Convert an older encoded u32 passthrough hotkey (bits 8..=15 MOD_* flags,
+/// bits 0..=7 virtual key) into the canonical string used by `hotkey::HotkeySpec`.
+fn migrate_legacy_passthrough_hotkey(encoded: u32) -> String {
+    if encoded == LEGACY_PASSTHROUGH_CTRL_ALT_P {
+        return DEFAULT_PASSTHROUGH_HOTKEY.to_string();
     }
-}
-
-/// Human-readable combo, e.g. "Ctrl + Alt + P".
-pub fn format_hotkey(encoded: u32) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let modifiers = hotkey_modifiers(encoded);
-    if modifiers & HOTKEY_MOD_CONTROL != 0 { parts.push("Ctrl".into()); }
-    if modifiers & HOTKEY_MOD_ALT != 0 { parts.push("Alt".into()); }
-    if modifiers & HOTKEY_MOD_SHIFT != 0 { parts.push("Shift".into()); }
-    if modifiers & HOTKEY_MOD_WIN != 0 { parts.push("Win".into()); }
-    let vk = hotkey_vk(encoded);
-    let key = if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
-        (vk as u8 as char).to_string()
-    } else if (0x70..=0x7B).contains(&vk) {
-        format!("F{}", vk - 0x6F)
-    } else {
-        "?".into()
-    };
-    parts.push(key);
-    parts.join(" + ")
+    let mods = (encoded >> 8) & 0x0F;
+    let vk = encoded & 0xFF;
+    crate::hotkey::HotkeySpec::from_input(
+        mods & 0x0002 != 0,
+        mods & 0x0001 != 0,
+        mods & 0x0004 != 0,
+        mods & 0x0008 != 0,
+        vk,
+    )
+    .map(crate::hotkey::HotkeySpec::format_canonical)
+    .unwrap_or_else(|| DEFAULT_PASSTHROUGH_HOTKEY.to_string())
 }
 
 pub const UI_FONT_SIZE_PX_MIN: u32 = 9;
@@ -399,8 +360,11 @@ pub struct AppConfig {
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub mouse_passthrough: bool,
-    /// Encoded global hotkey that toggles mouse passthrough (0 = disabled).
-    pub passthrough_hotkey: u32,
+    /// Canonical global hotkey that toggles mouse passthrough (empty = unset).
+    pub hotkey_toggle_passthrough: String,
+    /// Legacy encoded passthrough hotkey from custom builds up to v1.0.3-custom.1; migrated on sanitize.
+    #[serde(default, skip_serializing, rename = "passthrough_hotkey")]
+    legacy_passthrough_hotkey: Option<u32>,
     pub hotkey_toggle_visible: String,
     pub hotkey_toggle_expand: String,
     pub widget_expand_enabled: bool,
@@ -598,7 +562,8 @@ impl Default for AppConfig {
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
             mouse_passthrough: false,
-            passthrough_hotkey: default_passthrough_hotkey(),
+            hotkey_toggle_passthrough: DEFAULT_PASSTHROUGH_HOTKEY.to_string(),
+            legacy_passthrough_hotkey: None,
             hotkey_toggle_visible: String::new(),
             hotkey_toggle_expand: String::new(),
             widget_expand_enabled: true,
@@ -806,10 +771,6 @@ impl AppConfig {
             let clean = text.trim_start_matches('\u{FEFF}');
             match serde_json::from_str::<Self>(clean) {
                 Ok(mut cfg) => {
-                    // Old configs still carrying the previous passthrough default move to Alt+U.
-                    if cfg.passthrough_hotkey == legacy_passthrough_hotkey() {
-                        cfg.passthrough_hotkey = default_passthrough_hotkey();
-                    }
                     cfg.sanitize();
                     logger::info(
                         "CONFIG",
@@ -878,12 +839,6 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
-        // A stored/garbage hotkey must never register a bare key or an unsupported key.
-        self.passthrough_hotkey = sanitize_hotkey(
-            self.passthrough_hotkey,
-            default_passthrough_hotkey(),
-        );
-
         // Keep the custom font inside the fixed island height envelope.
         self.ui_font_family = self.ui_font_family.trim().to_string();
         self.ui_font_size_px = self
@@ -995,17 +950,28 @@ impl AppConfig {
             a.minute = a.minute.min(59);
             a.repeat_mask &= 0x7F;
         }
+        if let Some(encoded) = self.legacy_passthrough_hotkey.take() {
+            self.hotkey_toggle_passthrough = migrate_legacy_passthrough_hotkey(encoded);
+        }
         self.hotkey_toggle_visible = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_visible);
         self.hotkey_toggle_expand = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_expand);
+        self.hotkey_toggle_passthrough =
+            crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_passthrough);
         if !self.hotkey_toggle_visible.is_empty()
             && self.hotkey_toggle_visible == self.hotkey_toggle_expand
         {
             self.hotkey_toggle_expand.clear();
         }
-        self.passthrough_hotkey = sanitize_hotkey(
-            self.passthrough_hotkey,
-            default_passthrough_hotkey(),
-        );
+        if !self.hotkey_toggle_visible.is_empty()
+            && self.hotkey_toggle_visible == self.hotkey_toggle_passthrough
+        {
+            self.hotkey_toggle_passthrough.clear();
+        }
+        if !self.hotkey_toggle_expand.is_empty()
+            && self.hotkey_toggle_expand == self.hotkey_toggle_passthrough
+        {
+            self.hotkey_toggle_passthrough.clear();
+        }
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
         // If upgrading from a config that predates AiQuota, pin AiQuota to slot 0 by default
@@ -1535,13 +1501,32 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_hotkey_defaults_and_sanitizes() {
+    fn passthrough_hotkey_defaults_sanitizes_and_migrates() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
-        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Alt + U");
-        cfg.passthrough_hotkey = encode_hotkey(0, 0x50);
+        assert_eq!(cfg.hotkey_toggle_passthrough, "Alt+U");
+        assert_eq!(
+            crate::hotkey::display_hotkey_string(&cfg.hotkey_toggle_passthrough).as_deref(),
+            Some("Alt + U")
+        );
+        cfg.hotkey_toggle_passthrough = "U".to_string();
         cfg.sanitize();
-        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
+        assert!(cfg.hotkey_toggle_passthrough.is_empty());
+        cfg.hotkey_toggle_passthrough = "ctrl+alt+p".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.hotkey_toggle_passthrough, "Ctrl+Alt+P");
+        // All three global hotkey slots are deduplicated.
+        cfg.hotkey_toggle_visible = "Ctrl+Alt+P".to_string();
+        cfg.sanitize();
+        assert!(cfg.hotkey_toggle_passthrough.is_empty());
+        // Old encoded u32 configs migrate to canonical strings.
+        let mut legacy_alt_u: AppConfig =
+            serde_json::from_str(r#"{"passthrough_hotkey": 341}"#).unwrap(); // 0x0155
+        legacy_alt_u.sanitize();
+        assert_eq!(legacy_alt_u.hotkey_toggle_passthrough, "Alt+U");
+        let mut legacy_ctrl_alt_p: AppConfig =
+            serde_json::from_str(r#"{"passthrough_hotkey": 848}"#).unwrap(); // 0x0350
+        legacy_ctrl_alt_p.sanitize();
+        assert_eq!(legacy_ctrl_alt_p.hotkey_toggle_passthrough, "Alt+U");
     }
 
     #[test]

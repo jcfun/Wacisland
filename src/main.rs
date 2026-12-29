@@ -48,7 +48,6 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
@@ -308,54 +307,6 @@ fn main() {
     }
 }
 
-const HOTKEY_TOGGLE_PASSTHROUGH: i32 = 1;
-
-/// Registers one encoded global hotkey on the island message window.
-fn register_global_hotkey(hwnd: HWND, id: i32, encoded: u32, name: &str) {
-    if encoded == 0 {
-        return;
-    }
-    unsafe {
-        let modifiers = windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
-            crate::config::hotkey_modifiers(encoded),
-        );
-        let vk = crate::config::hotkey_vk(encoded);
-        match RegisterHotKey(hwnd, id, modifiers, vk) {
-            Ok(()) => logger::info(
-                "HOTKEY",
-                &format!(
-                    "{} hotkey registered: {}",
-                    name,
-                    crate::config::format_hotkey(encoded)
-                ),
-            ),
-            Err(err) => logger::warn(
-                "HOTKEY",
-                &format!(
-                    "Could not register {} hotkey {} (possibly in use): {}",
-                    name,
-                    crate::config::format_hotkey(encoded),
-                    err
-                ),
-            ),
-        }
-    }
-}
-
-/// Re-register the custom passthrough hotkey on the island message window.
-/// Unregistering first guarantees a changed combo never leaves a stale binding behind.
-fn sync_global_hotkeys(hwnd: HWND, cfg: &AppConfig) {
-    unsafe {
-        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
-    }
-    register_global_hotkey(
-        hwnd,
-        HOTKEY_TOGGLE_PASSTHROUGH,
-        cfg.passthrough_hotkey,
-        "Passthrough",
-    );
-}
-
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
     crate::i18n::set_language(cfg.language);
@@ -441,7 +392,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
         state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd)
     });
-    sync_global_hotkeys(state.island.hwnd, &state.cfg);
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
@@ -684,8 +634,8 @@ fn recover_gpu_pipeline(app: &mut AppState) {
                     app._zorder_guard.update_target(new_island.hwnd);
                     app.gpu = new_gpu;
                     app.island = new_island;
-                    // The island message window was recreated, so re-bind both hotkeys.
-                    sync_global_hotkeys(app.island.hwnd, &app.cfg);
+                    // The island message window was recreated, so re-bind all global hotkeys.
+                    app.hotkeys.rebind(app.island.hwnd, &app.cfg);
                     let snap = app.smtc.snapshot();
                     render_island(
                         &mut app.island,
@@ -718,7 +668,11 @@ fn open_or_focus_settings(app: &mut AppState) {
     match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc, play_splash) {
         Ok(mut sw) => {
             app.settings_splash_shown = true;
-            sw.set_hotkey_conflicts(app.hotkeys.conflict_visible, app.hotkeys.conflict_expand);
+            sw.set_hotkey_conflicts(
+                app.hotkeys.conflict_visible,
+                app.hotkeys.conflict_expand,
+                app.hotkeys.conflict_passthrough,
+            );
             logger::info("SETTINGS", "Settings window opened");
             let snap = app.smtc.snapshot();
             sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
@@ -1229,7 +1183,7 @@ unsafe extern "system" fn island_wndproc(
                         &format!("Toggle visible triggered -> hidden={}", app.cfg.hidden),
                     );
                     touched = true;
-                } else if id == HOTKEY_TOGGLE_PASSTHROUGH {
+                } else if id == hotkey::HOTKEY_ID_TOGGLE_PASSTHROUGH {
                     app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
                     app.cfg.save();
                     logger::info(
@@ -1348,9 +1302,6 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_CLOSE => {
-                unsafe {
-                    let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
-                }
                 PostQuitMessage(0);
                 handled = true;
             }
@@ -1571,7 +1522,6 @@ unsafe extern "system" fn settings_wndproc(
                     SettingsAction::ConfigChanged => {
                         crate::i18n::set_language(app.cfg.language);
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
-                        sync_global_hotkeys(app.island.hwnd, &app.cfg);
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
@@ -1582,6 +1532,7 @@ unsafe extern "system" fn settings_wndproc(
                         sw.set_hotkey_conflicts(
                             app.hotkeys.conflict_visible,
                             app.hotkeys.conflict_expand,
+                            app.hotkeys.conflict_passthrough,
                         );
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);
@@ -1602,6 +1553,7 @@ unsafe extern "system" fn settings_wndproc(
                         sw.set_hotkey_conflicts(
                             app.hotkeys.conflict_visible,
                             app.hotkeys.conflict_expand,
+                            app.hotkeys.conflict_passthrough,
                         );
                         let snap = app.smtc.snapshot();
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
@@ -1668,6 +1620,7 @@ unsafe extern "system" fn settings_wndproc(
                         sw.set_hotkey_conflicts(
                             app.hotkeys.conflict_visible,
                             app.hotkeys.conflict_expand,
+                            app.hotkeys.conflict_passthrough,
                         );
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);
@@ -1732,13 +1685,12 @@ unsafe extern "system" fn settings_wndproc(
                     sw.on_keydown(wparam.0 as u32, ctrl, alt, shift, win, &mut app.cfg);
                 if cfg_changed {
                     app.cfg.save();
-                    sync_global_hotkeys(app.island.hwnd, &app.cfg);
-                    app.cfg.save();
                     app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
                     app.hotkeys.sync(&app.cfg);
                     sw.set_hotkey_conflicts(
                         app.hotkeys.conflict_visible,
                         app.hotkeys.conflict_expand,
+                        app.hotkeys.conflict_passthrough,
                     );
                     let snap = app.smtc.snapshot();
                     app.island.mark_dirty();
@@ -1755,6 +1707,7 @@ unsafe extern "system" fn settings_wndproc(
                     sw.set_hotkey_conflicts(
                         app.hotkeys.conflict_visible,
                         app.hotkeys.conflict_expand,
+                        app.hotkeys.conflict_passthrough,
                     );
                 }
                 if ui_changed {

@@ -998,6 +998,7 @@ impl DropdownKind {
 enum HotkeySlot {
     ToggleVisible,
     ToggleExpand,
+    TogglePassthrough,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1208,7 +1209,7 @@ impl ResetField {
                     || cfg.collapse_delay_ms != def.collapse_delay_ms
             }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
-            Self::PassthroughHotkey => cfg.passthrough_hotkey != def.passthrough_hotkey,
+            Self::PassthroughHotkey => cfg.hotkey_toggle_passthrough != def.hotkey_toggle_passthrough,
             Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible != def.hotkey_toggle_visible,
             Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand != def.hotkey_toggle_expand,
             Self::GameModeProcesses => cfg.game_mode_processes != def.game_mode_processes,
@@ -1429,7 +1430,7 @@ impl ResetField {
                 cfg.collapse_delay_ms = def.collapse_delay_ms;
             }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
-            Self::PassthroughHotkey => cfg.passthrough_hotkey = def.passthrough_hotkey,
+            Self::PassthroughHotkey => cfg.hotkey_toggle_passthrough = def.hotkey_toggle_passthrough,
             Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible.clear(),
             Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand.clear(),
             Self::GameModeProcesses => cfg.game_mode_processes = def.game_mode_processes,
@@ -1551,12 +1552,6 @@ impl ResetField {
         }
         true
     }
-}
-
-/// Which global hotkey the settings window is currently recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotkeyCapture {
-    Passthrough,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1895,11 +1890,11 @@ pub struct SettingsWindow {
     recording_hotkey: Option<HotkeySlot>,
     hotkey_conflict_visible: bool,
     hotkey_conflict_expand: bool,
+    hotkey_conflict_passthrough: bool,
     input_caret: usize,
     input_anchor: usize,
     dragging_input: Option<(WeatherInputField, Rect)>,
     last_input_click: Option<(WeatherInputField, Instant)>,
-    capturing_hotkey: Option<HotkeyCapture>,
     ime_anchor_dip: Option<(f32, f32)>,
     city_query_buf: String,
     city_candidates: Vec<WeatherCityCandidate>,
@@ -2090,11 +2085,11 @@ impl SettingsWindow {
                 recording_hotkey: None,
                 hotkey_conflict_visible: false,
                 hotkey_conflict_expand: false,
+                hotkey_conflict_passthrough: false,
                 input_caret: 0,
                 input_anchor: 0,
                 dragging_input: None,
                 last_input_click: None,
-                capturing_hotkey: None,
                 ime_anchor_dip: None,
                 city_query_buf: cfg.weather_city_name.clone(),
                 city_candidates: Vec::new(),
@@ -2532,10 +2527,12 @@ impl SettingsWindow {
             return SettingsAction::None;
         };
 
-        if !matches!(hit, ControlId::BtnPassthroughHotkey) {
-            self.capturing_hotkey = None;
-        }
-        if !matches!(hit, ControlId::BtnHotkeyToggleVisible | ControlId::BtnHotkeyToggleExpand) {
+        if !matches!(
+            hit,
+            ControlId::BtnHotkeyToggleVisible
+                | ControlId::BtnHotkeyToggleExpand
+                | ControlId::BtnPassthroughHotkey
+        ) {
             self.recording_hotkey = None;
         }
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
@@ -3054,10 +3051,13 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnPassthroughHotkey => {
-                // Record the next non-modifier key press as the global toggle combo.
-                self.capturing_hotkey = Some(HotkeyCapture::Passthrough);
-                self.search_focused = false;
                 self.focused_input = None;
+                self.search_focused = false;
+                self.recording_hotkey = if self.recording_hotkey == Some(HotkeySlot::TogglePassthrough) {
+                    None
+                } else {
+                    Some(HotkeySlot::TogglePassthrough)
+                };
                 SettingsAction::None
             }
             ControlId::BtnHotkeyToggleVisible => {
@@ -3757,6 +3757,87 @@ impl SettingsWindow {
             Rect { x: RAIL_HEADER_X, y, w: RAIL_HEADER_W, h: RAIL_HEADER_H },
             theme.text_muted,
         );
+    }
+
+    /// Shared global-hotkey row: recording, conflict and reset states match upstream.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hotkey_row(
+        &mut self,
+        hr: Rect,
+        slot: HotkeySlot,
+        ctrl_id: ControlId,
+        reset_f: ResetField,
+        icon: IconKind,
+        title: &str,
+        sub: &str,
+        raw_hk: &str,
+        conflict: bool,
+        cfg: &AppConfig,
+        theme: &Theme,
+        view_top: f32,
+    ) {
+        let btn_w = 152.0f32;
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, hr, icon, title, sub,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, btn_w + 48.0,
+        );
+        let btn = Rect {
+            x: hr.x + hr.w - 38.0 - btn_w,
+            y: hr.y + (hr.h - 26.0) * 0.5,
+            w: btn_w,
+            h: 26.0,
+        };
+        let top = btn.y.max(view_top);
+        let bottom = (btn.y + btn.h).min(SETTINGS_H_DIP);
+        if bottom > top + 1.0 {
+            self.zones.push(HitZone {
+                id: ctrl_id,
+                rect: Rect { x: btn.x, y: top, w: btn.w, h: bottom - top },
+            });
+        }
+        let recording = self.recording_hotkey == Some(slot);
+        let hovered = self.hovered == Some(ctrl_id);
+        let border_idle = if theme.dark {
+            rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.12)
+        };
+        let (bg, border, text_color) = if recording {
+            (theme.active_bg, theme.accent, theme.text_primary)
+        } else if conflict {
+            (
+                rgba(0.92, 0.25, 0.25, if theme.dark { 0.16 } else { 0.10 }),
+                rgba(0.92, 0.25, 0.25, 0.72),
+                rgba(0.95, 0.34, 0.34, 0.98),
+            )
+        } else if hovered {
+            (theme.hover_bg, border_idle, theme.text_primary)
+        } else {
+            (
+                theme.pill_bg,
+                border_idle,
+                if raw_hk.is_empty() {
+                    theme.text_secondary
+                } else {
+                    theme.text_primary
+                },
+            )
+        };
+        fill_rr(&self.dc, btn, 6.0, bg);
+        stroke_rr(&self.dc, btn, 6.0, if recording { 1.3 } else { 1.0 }, border);
+        let label = if recording {
+            crate::i18n::tr("请按下快捷键…").to_string()
+        } else if let Some(disp) = crate::hotkey::display_hotkey_string(raw_hk) {
+            if conflict {
+                format!("{} ({})", disp, crate::i18n::tr("已被占用"))
+            } else {
+                disp
+            }
+        } else {
+            crate::i18n::tr("未设置").to_string()
+        };
+        draw_text_s(&self.dc, &label, &self.fmt_badge, btn, text_color);
+        self.push_reset_btn_clipped(hr, reset_f, cfg, theme, view_top);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5649,34 +5730,20 @@ impl SettingsWindow {
         self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
         let r_hk = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
-        let hotkey_label = if self.capturing_hotkey == Some(HotkeyCapture::Passthrough) {
-            "请按下按键…".to_string()
-        } else if cfg.passthrough_hotkey == 0 {
-            "点击设置".to_string()
-        } else {
-            crate::config::format_hotkey(cfg.passthrough_hotkey)
-        };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r_hk, IconKind::Keyboard,
+        self.draw_hotkey_row(
+            r_hk,
+            HotkeySlot::TogglePassthrough,
+            ControlId::BtnPassthroughHotkey,
+            ResetField::PassthroughHotkey,
+            IconKind::Keyboard,
             "穿透快捷键",
-            "录制组合键后，按下即可快速切换鼠标穿透模式",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 170.0,
+            "全局快捷键一键切换鼠标穿透模式",
+            cfg.hotkey_toggle_passthrough.as_str(),
+            self.hotkey_conflict_passthrough,
+            cfg,
+            theme,
+            view_top,
         );
-        let hk_btn = Rect {
-            x: r_hk.x + r_hk.w - 172.0,
-            y: r_hk.y + (row_h - 28.0) * 0.5,
-            w: 132.0,
-            h: 28.0,
-        };
-        push_zone_clipped(&mut self.zones, ControlId::BtnPassthroughHotkey, hk_btn);
-        draw_action_button(
-            &self.dc, &mut self.svg, hk_btn, IconKind::Keyboard,
-            &hotkey_label,
-            self.capturing_hotkey == Some(HotkeyCapture::Passthrough),
-            self.hovered == Some(ControlId::BtnPassthroughHotkey),
-            theme, &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(r_hk, ResetField::PassthroughHotkey, cfg, theme, view_top);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
@@ -5913,61 +5980,10 @@ impl SettingsWindow {
                 w: card3.w,
                 h: row_h,
             };
-            let btn_w = 152.0f32;
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, hr, icon, title, sub,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, btn_w + 48.0,
+            self.draw_hotkey_row(
+                hr, slot, ctrl_id, reset_f, icon, title, sub, raw_hk, conflict,
+                cfg, theme, view_top,
             );
-            let btn = Rect {
-                x: hr.x + hr.w - 38.0 - btn_w,
-                y: hr.y + (row_h - 26.0) * 0.5,
-                w: btn_w,
-                h: 26.0,
-            };
-            push_zone_clipped(&mut self.zones, ctrl_id, btn);
-            let recording = self.recording_hotkey == Some(slot);
-            let hovered = self.hovered == Some(ctrl_id);
-            let border_idle = if theme.dark {
-                rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.12)
-            };
-            let (bg, border, text_color) = if recording {
-                (theme.active_bg, theme.accent, theme.text_primary)
-            } else if conflict {
-                (
-                    rgba(0.92, 0.25, 0.25, if theme.dark { 0.16 } else { 0.10 }),
-                    rgba(0.92, 0.25, 0.25, 0.72),
-                    rgba(0.95, 0.34, 0.34, 0.98),
-                )
-            } else if hovered {
-                (theme.hover_bg, border_idle, theme.text_primary)
-            } else {
-                (
-                    theme.pill_bg,
-                    border_idle,
-                    if raw_hk.is_empty() {
-                        theme.text_secondary
-                    } else {
-                        theme.text_primary
-                    },
-                )
-            };
-            fill_rr(&self.dc, btn, 6.0, bg);
-            stroke_rr(&self.dc, btn, 6.0, if recording { 1.3 } else { 1.0 }, border);
-            let label = if recording {
-                crate::i18n::tr("请按下快捷键…").to_string()
-            } else if let Some(disp) = crate::hotkey::display_hotkey_string(raw_hk) {
-                if conflict {
-                    format!("{} ({})", disp, crate::i18n::tr("已被占用"))
-                } else {
-                    disp
-                }
-            } else {
-                crate::i18n::tr("未设置").to_string()
-            };
-            draw_text_s(&self.dc, &label, &self.fmt_badge, btn, text_color);
-            self.push_reset_btn_clipped(hr, reset_f, cfg, theme, view_top);
         }
 
         unsafe {
@@ -6895,9 +6911,10 @@ impl SettingsWindow {
         self.recording_hotkey.is_some()
     }
 
-    pub fn set_hotkey_conflicts(&mut self, visible: bool, expand: bool) {
+    pub fn set_hotkey_conflicts(&mut self, visible: bool, expand: bool, passthrough: bool) {
         self.hotkey_conflict_visible = visible;
         self.hotkey_conflict_expand = expand;
+        self.hotkey_conflict_passthrough = passthrough;
     }
 
     pub fn on_keydown(
@@ -6909,40 +6926,6 @@ impl SettingsWindow {
         win: bool,
         cfg: &mut AppConfig,
     ) -> (bool, bool) {
-        if self.capturing_hotkey.is_some() {
-            use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
-            self.last_activity_at = Instant::now();
-            let down = |key: i32| unsafe { (GetKeyState(key) as u16 & 0x8000) != 0 };
-            if vk == 0x1B {
-                self.capturing_hotkey = None;
-                return (true, false);
-            }
-            // Modifier-only presses keep the recorder open until the real key arrives.
-            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
-                return (false, false);
-            }
-            let mut modifiers = 0u32;
-            if down(0x11) { modifiers |= crate::config::HOTKEY_MOD_CONTROL; }
-            if down(0x12) { modifiers |= crate::config::HOTKEY_MOD_ALT; }
-            if down(0x10) { modifiers |= crate::config::HOTKEY_MOD_SHIFT; }
-            if down(0x5B) || down(0x5C) { modifiers |= crate::config::HOTKEY_MOD_WIN; }
-            // A bare global key would hijack normal typing, so require a modifier.
-            if modifiers == 0 { return (false, false); }
-            let encoded = crate::config::encode_hotkey(modifiers, vk);
-            let applied = {
-                    cfg.passthrough_hotkey = encoded;
-                    cfg.sanitize();
-                    cfg.passthrough_hotkey
-                };
-            let name = "Passthrough";
-            cfg.save();
-            self.capturing_hotkey = None;
-            logger::info(
-                "SETTINGS",
-                &format!("{name} hotkey -> {}", crate::config::format_hotkey(applied)),
-            );
-            return (true, true);
-        }
         if let Some(slot) = self.recording_hotkey {
             if vk == 0x1B {
                 self.recording_hotkey = None;
@@ -6952,6 +6935,7 @@ impl SettingsWindow {
                 match slot {
                     HotkeySlot::ToggleVisible => cfg.hotkey_toggle_visible.clear(),
                     HotkeySlot::ToggleExpand => cfg.hotkey_toggle_expand.clear(),
+                    HotkeySlot::TogglePassthrough => cfg.hotkey_toggle_passthrough.clear(),
                 }
                 self.recording_hotkey = None;
                 return (true, true);
@@ -6966,13 +6950,28 @@ impl SettingsWindow {
                         if cfg.hotkey_toggle_expand == canon {
                             cfg.hotkey_toggle_expand.clear();
                         }
+                        if cfg.hotkey_toggle_passthrough == canon {
+                            cfg.hotkey_toggle_passthrough.clear();
+                        }
                         cfg.hotkey_toggle_visible = canon;
                     }
                     HotkeySlot::ToggleExpand => {
                         if cfg.hotkey_toggle_visible == canon {
                             cfg.hotkey_toggle_visible.clear();
                         }
+                        if cfg.hotkey_toggle_passthrough == canon {
+                            cfg.hotkey_toggle_passthrough.clear();
+                        }
                         cfg.hotkey_toggle_expand = canon;
+                    }
+                    HotkeySlot::TogglePassthrough => {
+                        if cfg.hotkey_toggle_visible == canon {
+                            cfg.hotkey_toggle_visible.clear();
+                        }
+                        if cfg.hotkey_toggle_expand == canon {
+                            cfg.hotkey_toggle_expand.clear();
+                        }
+                        cfg.hotkey_toggle_passthrough = canon;
                     }
                 }
                 self.recording_hotkey = None;

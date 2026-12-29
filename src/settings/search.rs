@@ -206,7 +206,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::Layout,
         "穿透快捷键",
-        "自定义全局组合键，按下即可切换鼠标穿透模式",
+        "全局快捷键一键切换鼠标穿透模式",
     ),
     (
         SettingsTab::Layout,

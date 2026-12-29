@@ -14,6 +14,7 @@ use crate::logger;
 
 pub const HOTKEY_ID_TOGGLE_VISIBLE: i32 = 0x5741;
 pub const HOTKEY_ID_TOGGLE_EXPAND: i32 = 0x5742;
+pub const HOTKEY_ID_TOGGLE_PASSTHROUGH: i32 = 0x5743;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeySpec {
@@ -290,8 +291,10 @@ pub struct GlobalHotkeyManager {
     hwnd: HWND,
     reg_visible: Option<HotkeySpec>,
     reg_expand: Option<HotkeySpec>,
+    reg_passthrough: Option<HotkeySpec>,
     pub conflict_visible: bool,
     pub conflict_expand: bool,
+    pub conflict_passthrough: bool,
     suspended: bool,
 }
 
@@ -307,34 +310,37 @@ impl GlobalHotkeyManager {
         if self.suspended {
             return;
         }
-        let want_vis = HotkeySpec::parse(&cfg.hotkey_toggle_visible);
-        let want_exp = HotkeySpec::parse(&cfg.hotkey_toggle_expand);
+        sync_slot(
+            self.hwnd,
+            HOTKEY_ID_TOGGLE_VISIBLE,
+            "toggle_visible",
+            &cfg.hotkey_toggle_visible,
+            &mut self.reg_visible,
+            &mut self.conflict_visible,
+        );
+        sync_slot(
+            self.hwnd,
+            HOTKEY_ID_TOGGLE_EXPAND,
+            "toggle_expand",
+            &cfg.hotkey_toggle_expand,
+            &mut self.reg_expand,
+            &mut self.conflict_expand,
+        );
+        sync_slot(
+            self.hwnd,
+            HOTKEY_ID_TOGGLE_PASSTHROUGH,
+            "toggle_passthrough",
+            &cfg.hotkey_toggle_passthrough,
+            &mut self.reg_passthrough,
+            &mut self.conflict_passthrough,
+        );
+    }
 
-        if want_vis != self.reg_visible || (want_vis.is_some() && self.conflict_visible) {
-            let mut old = self.reg_visible.take();
-            self.unregister_slot(HOTKEY_ID_TOGGLE_VISIBLE, &mut old);
-            self.conflict_visible = false;
-            if let Some(spec) = want_vis {
-                if self.register_slot(HOTKEY_ID_TOGGLE_VISIBLE, spec, "toggle_visible") {
-                    self.reg_visible = Some(spec);
-                } else {
-                    self.conflict_visible = true;
-                }
-            }
-        }
-
-        if want_exp != self.reg_expand || (want_exp.is_some() && self.conflict_expand) {
-            let mut old = self.reg_expand.take();
-            self.unregister_slot(HOTKEY_ID_TOGGLE_EXPAND, &mut old);
-            self.conflict_expand = false;
-            if let Some(spec) = want_exp {
-                if self.register_slot(HOTKEY_ID_TOGGLE_EXPAND, spec, "toggle_expand") {
-                    self.reg_expand = Some(spec);
-                } else {
-                    self.conflict_expand = true;
-                }
-            }
-        }
+    /// Rebind all slots to a new island message window (e.g. after GPU recovery).
+    pub fn rebind(&mut self, hwnd: HWND, cfg: &AppConfig) {
+        self.unregister_all();
+        self.hwnd = hwnd;
+        self.sync(cfg);
     }
 
     pub fn set_suspended(&mut self, suspended: bool, cfg: &AppConfig) {
@@ -351,52 +357,79 @@ impl GlobalHotkeyManager {
 
     pub fn unregister_all(&mut self) {
         let mut vis = self.reg_visible.take();
-        self.unregister_slot(HOTKEY_ID_TOGGLE_VISIBLE, &mut vis);
+        unregister_slot(self.hwnd, HOTKEY_ID_TOGGLE_VISIBLE, &mut vis);
         let mut exp = self.reg_expand.take();
-        self.unregister_slot(HOTKEY_ID_TOGGLE_EXPAND, &mut exp);
+        unregister_slot(self.hwnd, HOTKEY_ID_TOGGLE_EXPAND, &mut exp);
+        let mut pt = self.reg_passthrough.take();
+        unregister_slot(self.hwnd, HOTKEY_ID_TOGGLE_PASSTHROUGH, &mut pt);
         self.conflict_visible = false;
         self.conflict_expand = false;
-    }
-
-    fn register_slot(&self, id: i32, spec: HotkeySpec, label: &str) -> bool {
-        if self.hwnd.0.is_null() {
-            return false;
-        }
-        let mods = HOT_KEY_MODIFIERS(spec.modifiers | MOD_NOREPEAT.0);
-        let res = unsafe { RegisterHotKey(self.hwnd, id, mods, spec.vk) };
-        match res {
-            Ok(()) => {
-                logger::info(
-                    "HOTKEY",
-                    &format!("Registered {label} -> {}", spec.format_canonical()),
-                );
-                true
-            }
-            Err(e) => {
-                logger::warn(
-                    "HOTKEY",
-                    &format!(
-                        "Failed to register {label} ({}) — likely already in use: {e}",
-                        spec.format_canonical()
-                    ),
-                );
-                false
-            }
-        }
-    }
-
-    fn unregister_slot(&self, id: i32, slot: &mut Option<HotkeySpec>) {
-        if slot.take().is_some() && !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = UnregisterHotKey(self.hwnd, id);
-            }
-        }
+        self.conflict_passthrough = false;
     }
 }
 
 impl Drop for GlobalHotkeyManager {
     fn drop(&mut self) {
         self.unregister_all();
+    }
+}
+
+fn sync_slot(
+    hwnd: HWND,
+    id: i32,
+    label: &str,
+    raw: &str,
+    registered: &mut Option<HotkeySpec>,
+    conflict: &mut bool,
+) {
+    let want = HotkeySpec::parse(raw);
+    if want == *registered && !(*conflict && want.is_some()) {
+        return;
+    }
+    let mut old = registered.take();
+    unregister_slot(hwnd, id, &mut old);
+    *conflict = false;
+    if let Some(spec) = want {
+        if register_slot(hwnd, id, spec, label) {
+            *registered = Some(spec);
+        } else {
+            *conflict = true;
+        }
+    }
+}
+
+fn register_slot(hwnd: HWND, id: i32, spec: HotkeySpec, label: &str) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mods = HOT_KEY_MODIFIERS(spec.modifiers | MOD_NOREPEAT.0);
+    let res = unsafe { RegisterHotKey(hwnd, id, mods, spec.vk) };
+    match res {
+        Ok(()) => {
+            logger::info(
+                "HOTKEY",
+                &format!("Registered {label} -> {}", spec.format_canonical()),
+            );
+            true
+        }
+        Err(e) => {
+            logger::warn(
+                "HOTKEY",
+                &format!(
+                    "Failed to register {label} ({}) — likely already in use: {e}",
+                    spec.format_canonical()
+                ),
+            );
+            false
+        }
+    }
+}
+
+fn unregister_slot(hwnd: HWND, id: i32, slot: &mut Option<HotkeySpec>) {
+    if slot.take().is_some() && !hwnd.0.is_null() {
+        unsafe {
+            let _ = UnregisterHotKey(hwnd, id);
+        }
     }
 }
 
