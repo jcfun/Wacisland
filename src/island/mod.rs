@@ -510,6 +510,7 @@ pub struct IslandWindow {
     game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
+    passthrough_style_synced: bool,
     passthrough_hovered: bool,
     passthrough_fade: f32,
     passthrough_target: f32,
@@ -672,6 +673,13 @@ impl IslandWindow {
             // On autostart, CreateWindowInBand/DWM init can surface the window before
             // `is_visible` transitions, which would block Explorer's address/search bar.
             let _ = ShowWindow(hwnd, SW_HIDE);
+            // Normalize ex_style and force DWM to recompute the hit-test surface at
+            // startup. On autostart the shell can leave stale layered/transparent bits
+            // while `passthrough_ex_style_active` starts equal to cfg.mouse_passthrough,
+            // so no later toggle would clear them; toggling passthrough on/off fixes it.
+            unsafe {
+                apply_mouse_passthrough_style(hwnd, cfg.mouse_passthrough);
+            }
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
@@ -812,6 +820,7 @@ impl IslandWindow {
                 game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
+                passthrough_style_synced: false,
                 passthrough_hovered: false,
                 passthrough_fade: 1.0,
                 passthrough_target: 1.0,
@@ -1504,25 +1513,14 @@ impl IslandWindow {
     }
 
     fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
-        if self.passthrough_ex_style_active == enabled {
+        if self.passthrough_style_synced && self.passthrough_ex_style_active == enabled {
             return;
         }
         unsafe {
-            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
-            let next = if enabled { cur | mask } else { cur & !mask };
-            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND(std::ptr::null_mut()),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+            apply_mouse_passthrough_style(self.hwnd, enabled);
         }
         self.passthrough_ex_style_active = enabled;
+        self.passthrough_style_synced = true;
         if enabled {
             self.reset_pointer_interaction();
         } else {
@@ -4594,6 +4592,31 @@ fn pixel_region(
     } else {
         region
     }
+}
+
+/// Force the HWND's WS_EX_LAYERED / WS_EX_TRANSPARENT bits to match `enabled` and
+/// send SWP_FRAMECHANGED so DWM recomputes the window's hit-test surface.
+/// Called once at startup as well as on every passthrough toggle: on autostart the
+/// shell can leave stale style bits on the window while the state machine believes
+/// they already match `cfg.mouse_passthrough`, which leaves a hidden island
+/// intercepting clicks on Explorer's address/search bar until passthrough is
+/// toggled on and off once.
+unsafe fn apply_mouse_passthrough_style(hwnd: HWND, enabled: bool) {
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    let next = if enabled { cur | mask } else { cur & !mask };
+    if cur != next {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+    }
+    let _ = SetWindowPos(
+        hwnd,
+        HWND(std::ptr::null_mut()),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
 }
 
 fn apply_window_region(
