@@ -205,8 +205,8 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::Layout,
-        "穿透快捷键",
-        "全局快捷键一键切换鼠标穿透模式",
+        "开启 / 关闭鼠标穿透",
+        "全局快捷键一键开启或关闭鼠标穿透",
     ),
     (
         SettingsTab::Layout,
