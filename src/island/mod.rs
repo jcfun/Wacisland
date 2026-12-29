@@ -677,9 +677,7 @@ impl IslandWindow {
             // startup. On autostart the shell can leave stale layered/transparent bits
             // while `passthrough_ex_style_active` starts equal to cfg.mouse_passthrough,
             // so no later toggle would clear them; toggling passthrough on/off fixes it.
-            unsafe {
-                apply_mouse_passthrough_style(hwnd, cfg.mouse_passthrough);
-            }
+            apply_mouse_passthrough_style(hwnd, cfg.mouse_passthrough);
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
