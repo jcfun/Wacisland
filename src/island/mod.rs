@@ -673,10 +673,12 @@ impl IslandWindow {
             // On autostart, CreateWindowInBand/DWM init can surface the window before
             // `is_visible` transitions, which would block Explorer's address/search bar.
             let _ = ShowWindow(hwnd, SW_HIDE);
-            // Normalize ex_style and force DWM to recompute the hit-test surface at
-            // startup. On autostart the shell can leave stale layered/transparent bits
-            // while `passthrough_ex_style_active` starts equal to cfg.mouse_passthrough,
-            // so no later toggle would clear them; toggling passthrough on/off fixes it.
+            // Mirror a passthrough on/off toggle at startup: on autostart the shell
+            // can leave DWM's hit-test surface stale even when the ex_style bits
+            // already match cfg.mouse_passthrough, and only a full layered -> non-layered
+            // transition rebuilds it (the observed manual workaround). The window is
+            // already hidden here, so the transient flip is invisible.
+            apply_mouse_passthrough_style(hwnd, !cfg.mouse_passthrough);
             apply_mouse_passthrough_style(hwnd, cfg.mouse_passthrough);
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
