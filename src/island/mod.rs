@@ -670,16 +670,10 @@ impl IslandWindow {
             )?;
 
             // Always start explicitly hidden: the first tick decides whether to show.
-            // On autostart, CreateWindowInBand/DWM init can surface the window before
-            // `is_visible` transitions, which would block Explorer's address/search bar.
+            // A hidden window still gets the click-through style from the first
+            // `sync_mouse_passthrough_style` call (see that method) so its stale
+            // DWM hit-test surface can never intercept clicks.
             let _ = ShowWindow(hwnd, SW_HIDE);
-            // Mirror a passthrough on/off toggle at startup: on autostart the shell
-            // can leave DWM's hit-test surface stale even when the ex_style bits
-            // already match cfg.mouse_passthrough, and only a full layered -> non-layered
-            // transition rebuilds it (the observed manual workaround). The window is
-            // already hidden here, so the transient flip is invisible.
-            apply_mouse_passthrough_style(hwnd, !cfg.mouse_passthrough);
-            apply_mouse_passthrough_style(hwnd, cfg.mouse_passthrough);
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
@@ -1513,29 +1507,42 @@ impl IslandWindow {
     }
 
     fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
-        if self.passthrough_style_synced && self.passthrough_ex_style_active == enabled {
+        // A hidden island must never intercept mouse input. The window is created
+        // with CreateWindowInBand and stays hidden; on Windows 11 a hidden band
+        // window that was never layered keeps a stale DWM hit-test surface covering
+        // its whole rect, which blocks clicks on Explorer's address/search bar even
+        // though IsWindowVisible is false. Keeping WS_EX_LAYERED | WS_EX_TRANSPARENT
+        // applied while hidden makes the window click-through and rebuilds that
+        // surface; the bits are cleared again before the island is shown.
+        let click_through = enabled || !self.is_visible;
+        if self.passthrough_style_synced && self.passthrough_ex_style_active == click_through {
             return;
         }
         unsafe {
-            apply_mouse_passthrough_style(self.hwnd, enabled);
+            apply_mouse_passthrough_style(self.hwnd, click_through);
         }
-        self.passthrough_ex_style_active = enabled;
+        self.passthrough_ex_style_active = click_through;
         self.passthrough_style_synced = true;
-        if enabled {
+        if click_through {
             self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
         }
         self.dirty = true;
-        logger::info(
-            "ISLAND",
-            if enabled {
-                "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
-            } else {
-                "Mouse passthrough disabled"
-            },
-        );
+        if enabled {
+            logger::info(
+                "ISLAND",
+                "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)",
+            );
+        } else if click_through {
+            logger::info(
+                "ISLAND",
+                "Hidden island forced click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT)",
+            );
+        } else {
+            logger::info("ISLAND", "Mouse passthrough disabled");
+        }
     }
 
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
@@ -1587,6 +1594,11 @@ impl IslandWindow {
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
+            // Update the click-through style for the new visibility state before
+            // ShowWindow: hidden -> layered/transparent (click-through), shown ->
+            // match the configured passthrough so the island is interactive again.
+            let pt = self.effective_mouse_passthrough(cfg);
+            self.sync_mouse_passthrough_style(pt);
             if !should_show {
                 self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
