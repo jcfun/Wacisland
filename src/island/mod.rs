@@ -141,33 +141,45 @@ pub(super) fn build_expanded_pages(
     standalone_widgets: bool,
     current_target: crate::widgets::ExpandedTarget,
 ) -> Vec<ExpandedPage> {
-    let mut pages = Vec::with_capacity(media.available_sessions.len().max(1) + crate::widgets::WidgetKind::COUNT);
-    // The primary (media / idle) panel obeys its own expand mode, just like the
-    // functional widget cards do. "不交互" drops it from the pager entirely,
-    // leaving only widget pages (with the Idle fallback below).
+    // 主区（媒体 / 待机）面板遵守自己的展开模式，与功能区卡片一致。"不交互"
+    // 会把它从翻页列表移除，只留下卡片页（末尾仍有 Idle 兜底）。
     let primary_pageable = cfg.can_page_primary();
+    let mut primary_pages = Vec::new();
     if media.has_session {
         if primary_pageable {
             if !media.available_sessions.is_empty() {
                 for entry in &media.available_sessions {
-                    pages.push(ExpandedPage::MediaSession(entry.source_id.clone()));
+                    primary_pages.push(ExpandedPage::MediaSession(entry.source_id.clone()));
                 }
             } else {
-                pages.push(ExpandedPage::MediaSession(media.app_id.clone()));
+                primary_pages.push(ExpandedPage::MediaSession(media.app_id.clone()));
             }
         }
     } else if primary_pageable
         && (!standalone_widgets || current_target == crate::widgets::ExpandedTarget::Base)
     {
-        pages.push(ExpandedPage::Idle);
+        primary_pages.push(ExpandedPage::Idle);
     }
 
-    if !side_mode {
-        for kind in crate::widgets::visible_widgets(cfg).into_iter().flatten() {
+    let mut pages = Vec::with_capacity(primary_pages.len() + crate::widgets::WidgetKind::COUNT);
+    if side_mode {
+        // 侧边模式没有功能区卡片，只有主区页面。
+        pages.extend(primary_pages);
+    } else {
+        // 翻页顺序与功能区项目排序一致：主区页插到配置的主区位置，前后依次是
+        // 可翻页卡片。播放时隐藏的卡片用与绘制相同的顺序过滤，避免留下空位。
+        let media_playing = media.has_session && media.is_playing;
+        let (order, leading) = crate::widgets::primary_zone_placement_order(cfg, media_playing);
+        for (i, &kind) in order.iter().enumerate() {
+            if i == leading {
+                pages.extend(primary_pages.drain(..));
+            }
             if cfg.can_page_widget(kind) {
                 pages.push(ExpandedPage::Widget(kind));
             }
         }
+        // 主区位于最右侧（或没有卡片）时，插在末尾。
+        pages.extend(primary_pages);
     }
 
     if pages.is_empty() {
@@ -4906,7 +4918,7 @@ mod pager_tests {
     }
 
     #[test]
-    fn unified_pages_prioritize_media_sessions_then_expandable_widgets_in_island_order() {
+    fn unified_pages_follow_feature_order_with_primary_at_its_configured_position() {
         use crate::smtc::SmtcSessionEntry;
         use crate::widgets::{ExpandedTarget, FeatureItem, WidgetKind};
 
@@ -4951,17 +4963,17 @@ mod pager_tests {
         assert_eq!(
             pages,
             vec![
+                ExpandedPage::Widget(WidgetKind::Weather),
                 ExpandedPage::MediaSession("a.exe".into()),
                 ExpandedPage::MediaSession("b.exe".into()),
-                ExpandedPage::Widget(WidgetKind::Weather),
                 ExpandedPage::Widget(WidgetKind::Network),
             ]
         );
-        assert_eq!(step_expanded_page(&pages, 0, 1), Some(&ExpandedPage::MediaSession("b.exe".into())));
-        assert_eq!(step_expanded_page(&pages, 1, 1), Some(&ExpandedPage::Widget(WidgetKind::Weather)));
+        assert_eq!(step_expanded_page(&pages, 0, 1), Some(&ExpandedPage::MediaSession("a.exe".into())));
+        assert_eq!(step_expanded_page(&pages, 1, 1), Some(&ExpandedPage::MediaSession("b.exe".into())));
         assert_eq!(step_expanded_page(&pages, 2, 1), Some(&ExpandedPage::Widget(WidgetKind::Network)));
-        assert_eq!(step_expanded_page(&pages, 3, 1), Some(&ExpandedPage::MediaSession("a.exe".into())));
-        assert_eq!(step_expanded_page(&pages, 2, -1), Some(&ExpandedPage::MediaSession("b.exe".into())));
+        assert_eq!(step_expanded_page(&pages, 3, 1), Some(&ExpandedPage::Widget(WidgetKind::Weather)));
+        assert_eq!(step_expanded_page(&pages, 2, -1), Some(&ExpandedPage::MediaSession("a.exe".into())));
 
         cfg.widget_expand_enabled = false;
         let media_only = build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base);
@@ -4975,6 +4987,87 @@ mod pager_tests {
         assert_eq!(
             expanded_page_nav(&cfg, &media, false, false, ExpandedTarget::Base),
             (false, true)
+        );
+    }
+
+    #[test]
+    fn expanded_pages_track_primary_position_and_media_hidden_widgets() {
+        use crate::widgets::{ExpandedTarget, FeatureItem, WidgetKind};
+
+        let mut cfg = AppConfig::default();
+        for w in [WidgetKind::Weather, WidgetKind::Network, WidgetKind::Calendar] {
+            cfg.set_widget_enabled(w, true);
+        }
+        // 功能区排序：Weather, Network, 主区, Calendar -> 主区插在第 2 个卡片之后。
+        cfg.apply_feature_order(&[
+            FeatureItem::Widget(WidgetKind::Weather),
+            FeatureItem::Widget(WidgetKind::Network),
+            FeatureItem::Primary,
+            FeatureItem::Widget(WidgetKind::Calendar),
+            FeatureItem::Widget(WidgetKind::Clock),
+            FeatureItem::Widget(WidgetKind::AiQuota),
+            FeatureItem::Widget(WidgetKind::Resource),
+            FeatureItem::Widget(WidgetKind::Battery),
+            FeatureItem::Widget(WidgetKind::FileRelay),
+            FeatureItem::Widget(WidgetKind::Clipboard),
+        ]);
+        let media = mock_media("a.exe", "Track A");
+
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![
+                ExpandedPage::Widget(WidgetKind::Weather),
+                ExpandedPage::Widget(WidgetKind::Network),
+                ExpandedPage::MediaSession("a.exe".into()),
+                ExpandedPage::Widget(WidgetKind::Calendar),
+            ]
+        );
+
+        // 不可翻页的卡片不占位，但也不改变主区的插入点。
+        cfg.calendar_expand_mode = crate::config::WidgetExpandMode::Disabled;
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![
+                ExpandedPage::Widget(WidgetKind::Weather),
+                ExpandedPage::Widget(WidgetKind::Network),
+                ExpandedPage::MediaSession("a.exe".into()),
+            ]
+        );
+        cfg.calendar_expand_mode = crate::config::WidgetExpandMode::Expandable;
+
+        // 播放时隐藏的卡片按绘制顺序过滤后重算主区位置：只保留 Calendar，主区回到最前。
+        cfg.hide_widgets_during_media = true;
+        cfg.media_kept_widgets = vec![WidgetKind::Calendar];
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![
+                ExpandedPage::MediaSession("a.exe".into()),
+                ExpandedPage::Widget(WidgetKind::Calendar),
+            ]
+        );
+        cfg.hide_widgets_during_media = false;
+
+        // 主区排在最右侧时，翻页列表也把它放在末尾。
+        cfg.apply_feature_order(&[
+            FeatureItem::Widget(WidgetKind::Weather),
+            FeatureItem::Widget(WidgetKind::Network),
+            FeatureItem::Widget(WidgetKind::Calendar),
+            FeatureItem::Primary,
+            FeatureItem::Widget(WidgetKind::Clock),
+            FeatureItem::Widget(WidgetKind::AiQuota),
+            FeatureItem::Widget(WidgetKind::Resource),
+            FeatureItem::Widget(WidgetKind::Battery),
+            FeatureItem::Widget(WidgetKind::FileRelay),
+            FeatureItem::Widget(WidgetKind::Clipboard),
+        ]);
+        assert_eq!(
+            build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base),
+            vec![
+                ExpandedPage::Widget(WidgetKind::Weather),
+                ExpandedPage::Widget(WidgetKind::Network),
+                ExpandedPage::Widget(WidgetKind::Calendar),
+                ExpandedPage::MediaSession("a.exe".into()),
+            ]
         );
     }
 
